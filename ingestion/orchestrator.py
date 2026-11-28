@@ -38,6 +38,7 @@ Integration:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -182,8 +183,11 @@ class IngestionManager:
             result.files_processed, result.files_skipped, len(crawl_report.deleted_node_ids),
         )
 
+        lightweight_mode = os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").strip().lower() == "true"
+
         # --- REPAIR: repair any missing vectors before noop short-circuit ---
-        self.repair_missing_vectors(project_uuid, result)
+        if not lightweight_mode:
+            self.repair_missing_vectors(project_uuid, result)
 
         # --- Short-circuit: nothing new and nothing deleted ---
         if not crawl_report.new_files and not crawl_report.deleted_node_ids:
@@ -246,30 +250,35 @@ class IngestionManager:
                     logger.warning("Failed post-ingestion cleanup for %s: %s", f.relative_path, e)
 
 
-        # --- STEP 5: EMBED ---
+        # --- STEP 5: EMBED & STEP 6: STORE Vector ---
         embed_items: list[dict] = []
         step5_had_failures = False
-        if chunks:
-            logger.info("[5/8] EMBED — Generating embeddings for %d chunks...", len(chunks))
-            embed_items = self._step_embed(chunks, project_uuid, result)
-            if result.embeddings_failed > 0:
-                step5_had_failures = True
-            logger.info("[5/8] EMBED completed: %d embeddings generated.", len(embed_items))
-
-        # --- STEP 6: STORE Vector ---
-        if embed_items:
-            logger.info("[6/8] STORE Vector — Batch insert of %d embeddings...", len(embed_items))
-            stored = self._step_store_vector(embed_items, result)
-            result.embeddings_stored = stored
-            logger.info("[6/8] STORE Vector completed: %d embeddings stored.", stored)
-
-        # --- REPAIR: repair any missing vectors after step 6 in normal flow ---
-        # If Step 5 already experienced embedding failures due to unavailable model,
-        # skip immediate retry in the same cycle to prevent duplicate failure counts.
-        if not step5_had_failures:
-            self.repair_missing_vectors(project_uuid, result)
+        if lightweight_mode:
+            if chunks:
+                logger.info("[5/8] EMBED — Skipped (GRAFO_LIGHTWEIGHT_MODE=true).")
+                logger.info("[6/8] STORE Vector — Skipped (GRAFO_LIGHTWEIGHT_MODE=true).")
         else:
-            logger.info("Skipping immediate vector repair in this cycle because Step 5 experienced embedding failures.")
+            if chunks:
+                logger.info("[5/8] EMBED — Generating embeddings for %d chunks...", len(chunks))
+                embed_items = self._step_embed(chunks, project_uuid, result)
+                if result.embeddings_failed > 0:
+                    step5_had_failures = True
+                logger.info("[5/8] EMBED completed: %d embeddings generated.", len(embed_items))
+
+            # --- STEP 6: STORE Vector ---
+            if embed_items:
+                logger.info("[6/8] STORE Vector — Batch insert of %d embeddings...", len(embed_items))
+                stored = self._step_store_vector(embed_items, result)
+                result.embeddings_stored = stored
+                logger.info("[6/8] STORE Vector completed: %d embeddings stored.", stored)
+
+            # --- REPAIR: repair any missing vectors after step 6 in normal flow ---
+            # If Step 5 already experienced embedding failures due to unavailable model,
+            # skip immediate retry in the same cycle to prevent duplicate failure counts.
+            if not step5_had_failures:
+                self.repair_missing_vectors(project_uuid, result)
+            else:
+                logger.info("Skipping immediate vector repair in this cycle because Step 5 experienced embedding failures.")
 
         # --- STEP 7: GARBAGE COLLECTION ---
         if crawl_report.deleted_node_ids:
@@ -527,16 +536,23 @@ class IngestionManager:
                 self._step_summarize_threaded(regular_chunks, results, result)
 
         # Assign generated summaries and tags to their corresponding chunks
+        genuine_summaries: list[SummaryResult] = []
         for idx, chunk in enumerate(chunks):
             res = results[idx]
             if res is not None:
-                # Only persist genuine LLM summaries, omitting [DUMB] truncation fallbacks
-                if getattr(res, "summary", None) and not getattr(res, "is_dumb_summary", False):
-                    chunk.cached_summary = res.summary
+                # Only persist and count genuine LLM summaries, omitting [DUMB] truncation fallbacks
+                summary_text = getattr(res, "summary", None)
+                if (
+                    isinstance(summary_text, str)
+                    and summary_text.strip()
+                    and not getattr(res, "is_dumb_summary", False)
+                ):
+                    chunk.cached_summary = summary_text
+                    genuine_summaries.append(res)
                 if getattr(res, "detected_tags", None):
                     chunk.detected_tags = list(set(chunk.detected_tags + res.detected_tags))
 
-        return [r for r in results if r is not None]
+        return genuine_summaries
 
     def _step_summarize_threaded(
         self,

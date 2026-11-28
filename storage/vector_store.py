@@ -156,8 +156,17 @@ class EmbeddingManager:
                     )
                 try:
                     from sentence_transformers import SentenceTransformer
-                    self._model = SentenceTransformer(self._config["model_name"])
-                    logger.info("FLASH model loaded: %s", self._config["model_name"])
+                    model_name = self._config["model_name"]
+                    try:
+                        self._model = SentenceTransformer(model_name, local_files_only=True)
+                    except Exception as cache_exc:
+                        logger.debug(
+                            "Offline cache load failed for %s (%s); falling back to standard load.",
+                            model_name,
+                            cache_exc,
+                        )
+                        self._model = SentenceTransformer(model_name)
+                    logger.info("FLASH model loaded: %s", model_name)
                 except (ImportError, ModuleNotFoundError) as e:
                     raise EmbeddingError(
                         "sentence-transformers not installed. "

@@ -91,13 +91,14 @@ class MCPToolGovernor:
         # Active session state dict: {session_id: current_fsm_state}
         self.sessions_state: Dict[str, str] = {}
 
-        # Static tool classification catalog (31 live MCP tools: 17 READ_ONLY, 12 LOCAL_MUTATION, 2 DANGEROUS)
+        # Static tool classification catalog (31 live MCP tools: 18 READ_ONLY, 11 LOCAL_MUTATION, 2 DANGEROUS)
         self.TOOL_CLASSIFICATION: Dict[str, str] = {
-            # READ_ONLY (17)
+            # READ_ONLY (18)
             "get_full_topology": "READ_ONLY",
             "get_trajectories": "READ_ONLY",
             "find_similar": "READ_ONLY",
             "concierge_search": "READ_ONLY",
+            "concierge_wakeup": "READ_ONLY",
             "concierge_resume": "READ_ONLY",
             "concierge_load": "READ_ONLY",
             "concierge_status": "READ_ONLY",
@@ -112,13 +113,12 @@ class MCPToolGovernor:
             "agent_get_checkpoint": "READ_ONLY",
             "agent_list_checkpoints": "READ_ONLY",
 
-            # LOCAL_MUTATION (12)
+            # LOCAL_MUTATION (11)
             "concierge_set_state": "LOCAL_MUTATION",
             "agent_save_checkpoint": "LOCAL_MUTATION",
             "concierge_register": "LOCAL_MUTATION",
             "concierge_mine": "LOCAL_MUTATION",
             "concierge_commit": "LOCAL_MUTATION",
-            "concierge_wakeup": "LOCAL_MUTATION",
             "concierge_store_fact": "LOCAL_MUTATION",
             "concierge_set_memory": "LOCAL_MUTATION",
             "concierge_feedback": "LOCAL_MUTATION",
@@ -195,10 +195,22 @@ class MCPToolGovernor:
         if category in rules["allowed_categories"] or tool_name in rules["allowed_tools"]:
             return True
 
-        raise SecurityException(
+        msg = (
             f"Access denied: tool '{tool_name}' (category '{category}') "
             f"is blocked during state '{current_state}' for session '{session_id}'."
         )
+        if current_state == "PLANNING" and category == "LOCAL_MUTATION":
+            msg += (
+                " To enable write/mutation tools, restart the MCP server "
+                "with GRAFO_DEFAULT_STATE=EXECUTION."
+            )
+        elif category == "DANGEROUS":
+            msg += (
+                " To enable dangerous maintenance tools, restart the MCP server "
+                "with GRAFO_DEFAULT_STATE=MAINTENANCE."
+            )
+
+        raise SecurityException(msg)
 
 
 _shared_governor: Optional[MCPToolGovernor] = None

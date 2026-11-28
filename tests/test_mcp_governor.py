@@ -32,7 +32,7 @@ class TestMCPToolGovernor(unittest.TestCase):
         ]
 
     def test_classification_partition_and_three_state_disclosure_matrix(self):
-        """Valida partição exata 17/12/2 (31 tools), concierge_set_state=LOCAL_MUTATION e matriz de 3 estados."""
+        """Valida partição exata 18/11/2 (31 tools), concierge_set_state=LOCAL_MUTATION e matriz de 3 estados."""
         counts = {"READ_ONLY": 0, "LOCAL_MUTATION": 0, "DANGEROUS": 0}
         for tool_name, category in self.governor.TOOL_CLASSIFICATION.items():
             self.assertIn(category, counts, f"Categoria inesperada em {tool_name}: {category}")
@@ -40,7 +40,8 @@ class TestMCPToolGovernor(unittest.TestCase):
 
         self.assertEqual(len(self.governor.TOOL_CLASSIFICATION), 31)
         self.assertEqual(self.governor.TOOL_CLASSIFICATION["concierge_set_state"], "LOCAL_MUTATION")
-        self.assertEqual(counts, {"READ_ONLY": 17, "LOCAL_MUTATION": 12, "DANGEROUS": 2})
+        self.assertEqual(self.governor.TOOL_CLASSIFICATION["concierge_wakeup"], "READ_ONLY")
+        self.assertEqual(counts, {"READ_ONLY": 18, "LOCAL_MUTATION": 11, "DANGEROUS": 2})
 
         expected_states = {"PLANNING", "EXECUTION", "MAINTENANCE"}
         self.assertEqual(set(self.governor.TOOL_DISCLOSURE_MATRIX.keys()), expected_states)

@@ -190,6 +190,30 @@ class GrafoConcierge:
         except Exception as e:
             logger.warning("Failed to load semantic facts on wake_up: %s", e)
 
+        # Include user core memory blocks for the project scope (read-only)
+        core_memory: list[dict] = []
+        try:
+            folder_name = project.get("folder_name", "")
+            seen_keys: set[tuple[str, str, str]] = set()
+            scope_ids: list[str] = []
+            if folder_name:
+                scope_ids.append(folder_name)
+            if project_uuid and project_uuid != folder_name:
+                scope_ids.append(project_uuid)
+
+            for scope_id in scope_ids:
+                for block in self.get_core_memory_blocks("user", scope_id):
+                    key = (
+                        str(block.get("scope_type", "")),
+                        str(block.get("scope_id", "")),
+                        str(block.get("block_label", "")),
+                    )
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        core_memory.append(block)
+        except Exception as e:
+            logger.warning("Failed to load core memory on wake_up: %s", e)
+
         result = {
             "project": project,
             "resume": resume,
@@ -197,11 +221,12 @@ class GrafoConcierge:
             "recent_commits": recent_commits,
             "stats": stats,
             "semantic_facts": semantic_facts,
+            "core_memory": core_memory,
         }
 
         logger.info(
-            "Wake-up: project=%s, commits=%d, ref_wings=%d, semantic_facts=%d",
-            project_uuid, len(recent_commits), len(ref_wings), len(semantic_facts),
+            "Wake-up: project=%s, commits=%d, ref_wings=%d, semantic_facts=%d, core_memory=%d",
+            project_uuid, len(recent_commits), len(ref_wings), len(semantic_facts), len(core_memory),
         )
         return result
 

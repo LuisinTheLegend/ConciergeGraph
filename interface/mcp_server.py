@@ -609,7 +609,7 @@ class GrafoConciergeServer:
             description=(
                 "Reactivates agent consciousness for a project. "
                 "Returns the Context Compass, Reference Wings, "
-                "latest commits and statistics."
+                "latest commits, statistics, semantic facts, and core memory blocks."
             ),
         )
         def concierge_wakeup(project_uuid: str) -> dict:
@@ -619,7 +619,7 @@ class GrafoConciergeServer:
                 project_uuid: UUID of the project.
 
             Returns:
-                Dictionary with Compass, Wings, commits and stats.
+                Dictionary with Compass, Wings, commits, stats, semantic facts, and core memory blocks.
             """
             return server._handle_wakeup(project_uuid)
 

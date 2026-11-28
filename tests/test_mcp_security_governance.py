@@ -7,7 +7,7 @@ Valida:
     vinculação da sessão ao objeto `session` do transporte MCP (WeakKeyDictionary),
     e resistência a spoofing via `_meta.client_id`.
   - BL-013: filtragem obrigatória de `list_tools()` e do handler low-level `ListToolsRequest`
-    do servidor MCP em `PLANNING` (17), `EXECUTION` (29) e `MAINTENANCE` (31).
+    do servidor MCP em `PLANNING` (18), `EXECUTION` (29) e `MAINTENANCE` (31).
 """
 
 from __future__ import annotations
@@ -231,16 +231,17 @@ def test_transport_session_isolation_meta_spoofing_immunity_and_gc(tmp_path, mon
 
 
 def test_bl013_list_tools_and_lowlevel_handler_always_filter_by_state(tmp_path, monkeypatch):
-    """BL-013: server.mcp.list_tools() e ListToolsRequest low-level filtram sempre (17 / 29 / 31)."""
+    """BL-013: server.mcp.list_tools() e ListToolsRequest low-level filtram sempre (18 / 29 / 31)."""
     server, _, store = _make_server(tmp_path, monkeypatch, default_state="PLANNING", max_state="MAINTENANCE")
     try:
         list_handler = server.mcp._mcp_server.request_handlers[types.ListToolsRequest]
         sess = _DummyTransportSession()
 
-        # 1. PLANNING (default) -> 17 READ_ONLY apenas
+        # 1. PLANNING (default) -> 18 READ_ONLY apenas
         tools_plan = asyncio.run(server.mcp.list_tools())
         names_plan = {t.name for t in tools_plan}
-        assert len(names_plan) == 17
+        assert len(names_plan) == 18
+        assert "concierge_wakeup" in names_plan
         assert not (names_plan & {"reset_collection", "delete_project", "concierge_commit", "concierge_set_state"})
 
         tok = request_ctx.set(
@@ -251,7 +252,7 @@ def test_bl013_list_tools_and_lowlevel_handler_always_filter_by_state(tmp_path, 
             assert {t.name for t in low_plan.root.tools} == names_plan
             # Chamada interna de cache miss passa req=None
             low_none = asyncio.run(list_handler(None))
-            assert len(low_none.root.tools) == 17
+            assert len(low_none.root.tools) == 18
 
             # 2. EXECUTION na sessão ativa -> 29 tools (sem DANGEROUS)
             sid = server._resolve_transport_session_id()

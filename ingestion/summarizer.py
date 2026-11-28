@@ -140,6 +140,23 @@ Respond with ONLY the JSON object, no markdown fences, no extra text."""
 
 _DISABLED_LLM_TOKENS = {"", "none", "off", "disabled", "false", "0"}
 
+_PROVIDER_KEY_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "gemini": ("GRAFO_LLM_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openai": ("GRAFO_LLM_API_KEY", "OPENAI_API_KEY"),
+    "openrouter": ("GRAFO_LLM_API_KEY", "OPENROUTER_API_KEY"),
+}
+
+
+def _resolve_effective_api_key(provider: str, api_key: Optional[str]) -> Optional[str]:
+    """Returns explicit api_key or first non-empty provider key env var, or None."""
+    if api_key is not None and api_key.strip():
+        return api_key.strip()
+    for env_var in _PROVIDER_KEY_ENV_VARS.get(provider, ()):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            return val
+    return None
+
 
 def resolve_llm_provider(
     model_name: Optional[str],
@@ -239,7 +256,22 @@ class LLMAdapter:
                 base_url=self._base_url,
                 explicit=provider,
             )
-            self._is_enabled = self._provider != "disabled"
+            if self._provider == "disabled":
+                self._is_enabled = False
+            elif self._provider in _PROVIDER_KEY_ENV_VARS:
+                effective_key = _resolve_effective_api_key(self._provider, self._api_key)
+                if not effective_key:
+                    self._is_enabled = False
+                    logger.info(
+                        "Zero-cost mode: no LLM API key configured for provider '%s'; "
+                        "LLM summarization disabled.",
+                        self._provider,
+                    )
+                else:
+                    self._api_key = effective_key
+                    self._is_enabled = True
+            else:
+                self._is_enabled = True
 
         logger.info(
             "LLMAdapter inicializado: model=%s, provider=%s, enabled=%s, custom_fn=%s",

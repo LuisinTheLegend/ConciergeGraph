@@ -7,6 +7,23 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.
 
 - Planejado para `v4.2`: adoção opcional da arquitetura *Escolha B* (`interface/queue_writer.py`).
 
+## [4.1.1] - 2026-11-28
+
+### Patch `v4.1.1` — Custo Zero LLM, Lightweight Limpo, Cache Offline e Governança de Wakeup
+
+- **Guarda de Custo Zero em LLM e Contagem Honesta de Sumários (`ingestion/summarizer.py`, `ingestion/orchestrator.py` — Bug #2):**
+  - `LLMAdapter.__init__` agora desativa provedores de nuvem (`gemini`, `openai`, `openrouter`) com `is_enabled=False` e log `INFO` único quando nenhuma chave de API efetiva está configurada (mantendo `call_fn` customizada e gateways locais `openai_compatible` com `GRAFO_LLM_BASE_URL` ativos).
+  - `IngestionManager._step_summarize` contabiliza em `summaries_generated` exclusivamente sumários LLM genuínos persistidos em SQLite, ignorando fallbacks `[DUMB]`.
+- **Modo Lightweight sem Falsos Erros de Embedding (`ingestion/orchestrator.py` — Bug #3):**
+  - `mine()` verifica `GRAFO_LIGHTWEIGHT_MODE=true` antes das etapas vetoriais, pulando `_step_embed`, `_step_store_vector` e `repair_missing_vectors` com log `INFO` e mantendo `embeddings_failed=0` e `errors=[]` sem afetar o relato de falhas reais em modo padrão.
+- **Carga Offline-First de `SentenceTransformer` (`storage/vector_store.py` — UX #9):**
+  - `EmbeddingManager._load_model` tenta carregar inicialmente com `local_files_only=True` e faz fallback transparente para o carregamento padrão caso o modelo ainda não esteja em cache local.
+- **Reclassificação Somente-Leitura e Memória Central no `concierge_wakeup` (`core/mcp_governor.py`, `core/middleware.py`, `interface/mcp_server.py` — UX #4):**
+  - `concierge_wakeup` movida para `READ_ONLY` (`18 READ_ONLY / 11 LOCAL_MUTATION / 2 DANGEROUS`; total permanece `31`) e `GrafoConcierge.wake_up` passa a incluir `core_memory` deduplicada via consultas puramente de leitura.
+- **Mensagens Acionáveis de Governança e Documentação (`core/mcp_governor.py`, `README.md`, `README.pt-BR.md`, `docs-grafo-concierge/README.md`, `.env.example` — UX #1):**
+  - `MCPToolGovernor.validate_tool_execution` mantém o prefixo `Access denied: ...` e informa a variável `GRAFO_DEFAULT_STATE=EXECUTION` (para `LOCAL_MUTATION` em `PLANNING`) ou `GRAFO_DEFAULT_STATE=MAINTENANCE` (para ferramentas `DANGEROUS`).
+  - Documentado no *Quick Start* / *Início Rápido* o comportamento padrão `PLANNING` vs `EXECUTION` e o consumo medido do Modo Lightweight (~108 MB RSS, ~5,8x menos RAM).
+
 ## [4.1.0] - 2026-11-25
 
 > **Nota histórica:** a tag pré-auditoria `V4.0.0` permanece preservada sem alterações no histórico Git; o pacote publicado como `4.1.0` consolida todo o núcleo V4 auditado em substituição à versão legada `3.8.2` no PyPI.

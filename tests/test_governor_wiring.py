@@ -148,9 +148,9 @@ def test_t5_governed_list_tools_filters_by_transport_session_state(tmp_path, mon
         gc._store = store
         server = GrafoConciergeServer(concierge=gc)
 
-        # Sem request_ctx ativo -> sessão "default" em PLANNING (17 ferramentas READ_ONLY)
+        # Sem request_ctx ativo -> sessão "default" em PLANNING (18 ferramentas READ_ONLY)
         unscoped = asyncio.run(server.mcp.list_tools())
-        assert len(unscoped) == 17
+        assert len(unscoped) == 18
         assert "default" not in server.governor.sessions_state
 
         # Em request_ctx com sessão de transporte dedicada -> "default" segue intocado
@@ -171,8 +171,9 @@ def test_t5_governed_list_tools_filters_by_transport_session_state(tmp_path, mon
 
             server.governor.set_session_state(sid, "PLANNING")
             planning_names = {t.name for t in asyncio.run(server.mcp.list_tools())}
-            assert len(planning_names) == 17
+            assert len(planning_names) == 18
             assert "get_full_topology" in planning_names
+            assert "concierge_wakeup" in planning_names
             assert "concierge_set_state" not in planning_names
             assert "concierge_commit" not in planning_names
             assert "delete_project" not in planning_names
