@@ -148,6 +148,7 @@ def test_wheel_contains_all_live_modules_and_entrypoints(tmp_path, monkeypatch):
 
         license_entries = [n for n in names if n.endswith(".dist-info/licenses/LICENSE")]
         assert len(license_entries) == 1, f"LICENSE SPDX ausente no wheel: {license_entries}"
+        assert "Provides-Extra: ast" in meta_lines, "Extra 'ast' ausente em METADATA do wheel"
 
         forbidden_unconditional = {
             "fastapi",
@@ -161,6 +162,12 @@ def test_wheel_contains_all_live_modules_and_entrypoints(tmp_path, monkeypatch):
             "rich",
             "packaging",
             "setuptools",
+            "tree_sitter",
+            "tree_sitter_python",
+            "tree_sitter_javascript",
+            "tree_sitter_typescript",
+            "tree_sitter_go",
+            "tree_sitter_rust",
         }
         unconditional_reqs = []
         for line in meta_lines:

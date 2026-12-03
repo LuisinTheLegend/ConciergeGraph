@@ -538,11 +538,19 @@ class SqliteStore:
             row = conn.execute("SELECT COUNT(*) AS c FROM edges WHERE target_id = ?", (node_id,)).fetchone()
         return row["c"] if row else 0
 
-    def delete_edge(self, source_id: int, target_id: int) -> None:
-        """Removes an edge."""
-        def _do(conn, s, t):
-            conn.execute("DELETE FROM edges WHERE source_id = ? AND target_id = ?", (s, t))
-        self._conn_mgr.write(_do, source_id, target_id)
+    def delete_edge(
+        self, source_id: int, target_id: int, relation_type: Optional[str] = None
+    ) -> None:
+        """Removes an edge (or all edges between source and target if relation_type is None)."""
+        def _do(conn, s, t, r):
+            if r is None:
+                conn.execute("DELETE FROM edges WHERE source_id = ? AND target_id = ?", (s, t))
+            else:
+                conn.execute(
+                    "DELETE FROM edges WHERE source_id = ? AND target_id = ? AND relation_type = ?",
+                    (s, t, r),
+                )
+        self._conn_mgr.write(_do, source_id, target_id, relation_type)
 
     # ===================================================================
     # TRAJECTORIES

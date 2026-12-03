@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS edges (
     valid_to_commit   TEXT NULL,
     confidence_tag    TEXT NOT NULL DEFAULT 'EXTRACTED'
         CHECK(confidence_tag IN ('EXTRACTED', 'INFERRED', 'AMBIGUOUS')),
-    PRIMARY KEY (source_id, target_id)
+    PRIMARY KEY (source_id, target_id, relation_type)
 );
 
 CREATE TABLE IF NOT EXISTS reference_wings (
@@ -160,6 +160,7 @@ CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(node_type);
 CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
 CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
+CREATE INDEX IF NOT EXISTS idx_edges_relation ON edges(relation_type);
 CREATE INDEX IF NOT EXISTS idx_refwings_project ON reference_wings(project_uuid);
 CREATE INDEX IF NOT EXISTS idx_trajectories_project ON trajectories(project_uuid);
 CREATE INDEX IF NOT EXISTS idx_trajectories_status ON trajectories(status);
@@ -230,7 +231,7 @@ class SchemaManager:
     """
 
     # Semantic schema version for controlling future migrations.
-    SCHEMA_VERSION: str = "3.8.2"
+    SCHEMA_VERSION: str = "3.9.0"
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
@@ -281,6 +282,71 @@ class SchemaManager:
                 )
                 self._conn.commit()
                 logger.info("Migration: 'owner_hash' column added to table 'agent_checkpoints'.")
+
+            # Atomic migration: upgrade legacy edges PK (source_id, target_id) ->
+            # (source_id, target_id, relation_type) without touching custom PK (id) schemas.
+            edge_info_rows = self._conn.execute("PRAGMA table_info(edges)").fetchall()
+            pk_cols = [
+                row[1]
+                for row in sorted(edge_info_rows, key=lambda r: r[5])
+                if row[5] > 0
+            ]
+            if pk_cols == ["source_id", "target_id"]:
+                if getattr(self._conn, "in_transaction", False):
+                    self._conn.commit()
+                fk_row = self._conn.execute("PRAGMA foreign_keys").fetchone()
+                fk_orig = bool(fk_row[0]) if fk_row else False
+                if fk_orig:
+                    self._conn.execute("PRAGMA foreign_keys = OFF;")
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE;")
+                    self._conn.execute("DROP TABLE IF EXISTS edges_new;")
+                    self._conn.execute("""
+                        CREATE TABLE edges_new (
+                            source_id     INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                            target_id     INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                            relation_type TEXT NOT NULL DEFAULT 'depends_on',
+                            weight        REAL NOT NULL DEFAULT 1.0,
+                            valid_from_commit TEXT NULL,
+                            valid_to_commit   TEXT NULL,
+                            confidence_tag    TEXT NOT NULL DEFAULT 'EXTRACTED'
+                                CHECK(confidence_tag IN ('EXTRACTED', 'INFERRED', 'AMBIGUOUS')),
+                            PRIMARY KEY (source_id, target_id, relation_type)
+                        );
+                    """)
+                    existing_edge_cols = {row[1] for row in edge_info_rows}
+                    ordered_edge_cols = (
+                        "source_id",
+                        "target_id",
+                        "relation_type",
+                        "weight",
+                        "valid_from_commit",
+                        "valid_to_commit",
+                        "confidence_tag",
+                    )
+                    copy_cols = [c for c in ordered_edge_cols if c in existing_edge_cols]
+                    cols_sql = ", ".join(copy_cols)
+                    self._conn.execute(
+                        f"INSERT INTO edges_new ({cols_sql}) SELECT {cols_sql} FROM edges;"
+                    )
+                    self._conn.execute("DROP TABLE edges;")
+                    self._conn.execute("ALTER TABLE edges_new RENAME TO edges;")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_relation ON edges(relation_type);")
+                    self._conn.execute("COMMIT;")
+                    logger.info(
+                        "Migration: 'edges' table migrated atomically to composite PK "
+                        "(source_id, target_id, relation_type)."
+                    )
+                except Exception as edge_mig_err:
+                    if getattr(self._conn, "in_transaction", False):
+                        self._conn.execute("ROLLBACK;")
+                    logger.error("Edges PK migration failed and was rolled back atomically: %s", edge_mig_err)
+                    raise
+                finally:
+                    if fk_orig:
+                        self._conn.execute("PRAGMA foreign_keys = ON;")
 
             # FTS5 Migration: upgrade nodes_fts to 4 columns (label, tags, summary, content)
             # with unicode61 remove_diacritics 2.

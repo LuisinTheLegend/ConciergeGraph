@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -77,6 +78,9 @@ class IngestionResult:
     status: str = "completed"
     embeddings_pending: int = 0
     resume_hint: Optional[str] = None
+    parse_quality: dict[str, int] = field(default_factory=lambda: {
+        "AST": 0, "DEGRADED": 0, "STRUCTURED": 0
+    })
 
     def to_dict(self) -> dict:
         """Converts to dict compatible with MCP response."""
@@ -95,6 +99,7 @@ class IngestionResult:
             "status": self.status,
             "embeddings_pending": self.embeddings_pending,
             "resume_hint": self.resume_hint,
+            "parse_quality": self.parse_quality,
         }
 
 
@@ -227,6 +232,21 @@ class IngestionManager:
         if crawl_report.new_files:
             logger.info("[2/8] PARSE — Semantic chunking of %d files...", len(crawl_report.new_files))
             chunks = self._step_parse(crawl_report.new_files, result)
+            degraded_code = 0
+            for c in chunks:
+                q = getattr(c, "parse_quality", "AST")
+                if q in result.parse_quality:
+                    result.parse_quality[q] += 1
+                else:
+                    result.parse_quality[q] = 1
+                if q == "DEGRADED" and c.category == FileCategory.CODE:
+                    degraded_code += 1
+            if degraded_code > 0:
+                logger.info(
+                    "PARSE: %d code chunks processed in DEGRADED mode. "
+                    "For full polyglot AST support, install optional extra: pip install \"concierge-graph[ast]\"",
+                    degraded_code,
+                )
             logger.info("[2/8] PARSE completed: %d chunks extracted.", len(chunks))
 
         # --- STEP 2.5: DELTA CACHE ---
@@ -780,12 +800,34 @@ class IngestionManager:
 
         # 3. PREPARE EDGES FOR BULK CREATION (new + cached)
         edges_to_create = []
-        file_module_map = {}
+        seen_edge_keys: set[tuple[int, int, str]] = set()
+        file_module_map: dict[str, int] = {}
+
+        # Include pre-existing MODULE nodes so incremental mine() resolves imports
+        for n in existing_nodes:
+            if n.get("type") == "module" or n.get("node_type") == "MODULE":
+                label = n.get("label", "")
+                sf = label.split("::", 1)[0] if "::" in label else label
+                norm_sf = sf.replace("\\", "/")
+                if norm_sf:
+                    file_module_map[norm_sf] = n["id"]
 
         # Maps modules (files) of the current batch
         for chunk in chunks:
             if chunk.chunk_type.value == "module" and chunk.node_id is not None:
-                file_module_map[chunk.source_file] = chunk.node_id
+                norm_sf = chunk.source_file.replace("\\", "/")
+                file_module_map[norm_sf] = chunk.node_id
+
+        def _append_edge(src: int, tgt: int, rel_type: str, weight: float = 1.0) -> None:
+            key = (src, tgt, rel_type)
+            if key not in seen_edge_keys:
+                seen_edge_keys.add(key)
+                edges_to_create.append({
+                    "source_id": src,
+                    "target_id": tgt,
+                    "relation_type": rel_type,
+                    "weight": weight,
+                })
 
         for chunk in chunks:
             chunk_node_id = chunk.node_id
@@ -793,49 +835,47 @@ class IngestionManager:
                 continue
 
             # Structural edges: directory -> file, file -> symbol
-            parent_dir = chunk.source_file.replace("\\", "/")
-            if "/" in parent_dir:
-                parent_dir = parent_dir.rsplit("/", 1)[0]
+            norm_sf = chunk.source_file.replace("\\", "/")
+            if "/" in norm_sf:
+                parent_dir = norm_sf.rsplit("/", 1)[0]
             else:
                 parent_dir = "<root>"
-                
+
             dir_id = dir_node_cache.get(parent_dir, -1)
 
             if chunk.chunk_type.value == "module":
                 if dir_id > 0:
-                    edges_to_create.append({
-                        "source_id": dir_id,
-                        "target_id": chunk_node_id,
-                        "relation_type": "contains",
-                        "weight": 1.0
-                    })
+                    _append_edge(dir_id, chunk_node_id, "contains", 1.0)
             else:
-                module_id = file_module_map.get(chunk.source_file)
+                module_id = file_module_map.get(norm_sf)
                 if module_id:
-                    edges_to_create.append({
-                        "source_id": module_id,
-                        "target_id": chunk_node_id,
-                        "relation_type": "contains",
-                        "weight": 1.0
-                    })
+                    _append_edge(module_id, chunk_node_id, "contains", 1.0)
                 elif dir_id > 0:
-                    edges_to_create.append({
-                        "source_id": dir_id,
-                        "target_id": chunk_node_id,
-                        "relation_type": "contains",
-                        "weight": 1.0
-                    })
+                    _append_edge(dir_id, chunk_node_id, "contains", 1.0)
+
+            # Import edges (imports) for MODULE chunks
+            if chunk.chunk_type.value == "module":
+                for import_spec in getattr(chunk, "imports", []):
+                    target_mod_id = self._resolve_import_target(norm_sf, import_spec, file_module_map)
+                    if target_mod_id and target_mod_id != chunk_node_id:
+                        _append_edge(chunk_node_id, target_mod_id, "imports", 1.0)
 
             # Call edges (calls)
             calls = getattr(chunk, "calls", [])
             for call_name in calls:
                 target_node_id = None
-                
+
                 # Check 1: Symbol lookup in the same file
                 if (chunk.source_file, call_name) in project_symbol_map:
                     target_node_id = project_symbol_map[(chunk.source_file, call_name)]
-                
-                # Check 2: Dotted path (ex: Class.method)
+
+                # Check 1b: Same-owner method lookup (e.g., self.step() inside Engine.run)
+                if not target_node_id and "." in chunk.symbol_name and "." not in call_name:
+                    owner = chunk.symbol_name.split(".", 1)[0]
+                    if (chunk.source_file, f"{owner}.{call_name}") in project_symbol_map:
+                        target_node_id = project_symbol_map[(chunk.source_file, f"{owner}.{call_name}")]
+
+                # Check 2: Dotted path (ex: Class.method or util.assist)
                 if not target_node_id and "." in call_name:
                     parts = call_name.split(".")
                     if (chunk.source_file, call_name) in project_symbol_map:
@@ -844,18 +884,15 @@ class IngestionManager:
                         last_part = parts[-1]
                         if (chunk.source_file, last_part) in project_symbol_map:
                             target_node_id = project_symbol_map[(chunk.source_file, last_part)]
-                            
+                        elif last_part in global_symbol_map:
+                            target_node_id = global_symbol_map[last_part][0]
+
                 # Check 3: Global symbol lookup in the project
                 if not target_node_id and call_name in global_symbol_map:
                     target_node_id = global_symbol_map[call_name][0]
 
                 if target_node_id and target_node_id != chunk_node_id:
-                    edges_to_create.append({
-                        "source_id": chunk_node_id,
-                        "target_id": target_node_id,
-                        "relation_type": "calls",
-                        "weight": 1.0
-                    })
+                    _append_edge(chunk_node_id, target_node_id, "calls", 1.0)
 
         # Executes bulk insert of edges
         if edges_to_create:
@@ -865,6 +902,135 @@ class IngestionManager:
                 logger.warning("Failed to persist edges in bulk (non-fatal): %s", e)
 
         return len(new_chunks)
+
+    @staticmethod
+    def _resolve_import_target(
+        source_file: str,
+        import_spec: str,
+        file_module_map: dict[str, int],
+    ) -> Optional[int]:
+        """Resolves an internal import specifier to a project MODULE node ID.
+
+        External dependencies (stdlib/third-party) return None silently.
+        """
+        if not import_spec or not file_module_map:
+            return None
+
+        norm_source = source_file.replace("\\", "/")
+        ext = posixpath.splitext(norm_source)[1].lower()
+        src_dir = posixpath.dirname(norm_source)
+        spec = import_spec.strip().strip("'\"`")
+        if not spec:
+            return None
+
+        # Python (.py)
+        if ext == ".py":
+            candidates: list[str] = []
+            if spec.startswith("."):
+                dots = len(spec) - len(spec.lstrip("."))
+                rest = spec[dots:].replace(".", "/")
+                cur_dir = src_dir
+                for _ in range(dots - 1):
+                    cur_dir = posixpath.dirname(cur_dir)
+                joined = posixpath.normpath(posixpath.join(cur_dir, rest)) if cur_dir else rest
+                if joined and joined != ".":
+                    candidates.extend([f"{joined}.py", f"{joined}/__init__.py"])
+                if cur_dir:
+                    candidates.append(f"{cur_dir}/__init__.py")
+                else:
+                    candidates.append("__init__.py")
+                for cand in candidates:
+                    if cand in file_module_map:
+                        return file_module_map[cand]
+                return None
+
+            mod_path = spec.replace(".", "/")
+            candidates.extend([f"{mod_path}.py", f"{mod_path}/__init__.py"])
+            for cand in candidates:
+                if cand in file_module_map:
+                    return file_module_map[cand]
+            for key in sorted(file_module_map):
+                if key.endswith(f"/{mod_path}.py") or key.endswith(f"/{mod_path}/__init__.py"):
+                    return file_module_map[key]
+            return None
+
+        # JS / TS (.js, .jsx, .ts, .tsx, .mjs, .cjs)
+        if ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+            if not spec.startswith("."):
+                return None
+            base = posixpath.normpath(posixpath.join(src_dir, spec)) if src_dir else posixpath.normpath(spec)
+            candidates = [base]
+            stem, base_ext = posixpath.splitext(base)
+            if base_ext in (".js", ".jsx", ".mjs", ".cjs"):
+                candidates.extend([f"{stem}.ts", f"{stem}.tsx"])
+            for suf in (
+                ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+                "/index.ts", "/index.tsx", "/index.js", "/index.jsx",
+            ):
+                candidates.append(f"{base}{suf}")
+            for cand in candidates:
+                if cand in file_module_map:
+                    return file_module_map[cand]
+            return None
+
+        # Go (.go)
+        if ext == ".go":
+            parts = [p for p in spec.split("/") if p]
+            if not parts:
+                return None
+            sorted_keys = sorted(file_module_map)
+            for idx in range(len(parts)):
+                cand = "/".join(parts[idx:])
+                for key in sorted_keys:
+                    if key == f"{cand}.go" or key.endswith(f"/{cand}.go"):
+                        return file_module_map[key]
+                for key in sorted_keys:
+                    if key.endswith(".go"):
+                        kdir = posixpath.dirname(key)
+                        if kdir == cand or kdir.endswith(f"/{cand}"):
+                            return file_module_map[key]
+            return None
+
+        # Rust (.rs)
+        if ext == ".rs":
+            if spec.startswith(("std::", "core::", "alloc::")):
+                return None
+            sorted_keys = sorted(file_module_map)
+            segs = [s for s in spec.split("::") if s]
+            if not segs:
+                return None
+
+            base_dir = src_dir
+            if segs[0] == "crate":
+                segs = segs[1:]
+                marker = f"/{norm_source}"
+                if "/src/" in marker:
+                    idx = marker.index("/src/")
+                    base_dir = marker[1:idx + 4]
+            elif segs[0] == "self":
+                segs = segs[1:]
+            elif segs[0] == "super":
+                while segs and segs[0] == "super":
+                    segs = segs[1:]
+                    base_dir = posixpath.dirname(base_dir)
+            else:
+                return None
+
+            if not segs:
+                return None
+
+            for end in (len(segs), max(1, len(segs) - 1)):
+                sub = "/".join(segs[:end])
+                local_base = posixpath.normpath(posixpath.join(base_dir, sub)) if base_dir else sub
+                for cand in (f"{local_base}.rs", f"{local_base}/mod.rs"):
+                    if cand in file_module_map:
+                        return file_module_map[cand]
+                for key in sorted_keys:
+                    if key.endswith(f"/{sub}.rs") or key.endswith(f"/{sub}/mod.rs"):
+                        return file_module_map[key]
+            return None
+
+        return None
 
     def _step_embed(self, chunks: list[ParsedChunk], project_uuid: str, result: IngestionResult) -> list[dict]:
         """Step 5: Batch embedding generation (only for new chunks)."""

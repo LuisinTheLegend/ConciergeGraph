@@ -10,3 +10,11 @@ rich>=13.0.0
 packaging>=21.0
 setuptools>=77.0.0
 wheel
+
+# Optional Polyglot AST Extra (tested in CI, never in requirements.txt)
+tree-sitter>=0.23
+tree-sitter-python>=0.23
+tree-sitter-javascript>=0.23
+tree-sitter-typescript>=0.23
+tree-sitter-go>=0.23
+tree-sitter-rust>=0.23

@@ -653,17 +653,24 @@ class GraphLogic:
             List of dicts: id, label, node_type, depth.
         """
         sql = """
-            WITH RECURSIVE dep_tree(id, label, node_type, depth) AS (
-                SELECT id, label, node_type, 0
-                FROM nodes WHERE id = ?
-                UNION ALL
-                SELECT n.id, n.label, n.node_type, dt.depth + 1
-                FROM nodes n
-                JOIN edges e ON n.id = e.target_id
-                JOIN dep_tree dt ON e.source_id = dt.id
-                WHERE dt.depth < ?
-            )
-            SELECT DISTINCT * FROM dep_tree ORDER BY depth;
+            WITH RECURSIVE
+                distinct_edges(source_id, target_id) AS (
+                    SELECT DISTINCT source_id, target_id FROM edges
+                ),
+                dep_tree(id, label, node_type, depth) AS (
+                    SELECT id, label, node_type, 0
+                    FROM nodes WHERE id = ?
+                    UNION
+                    SELECT n.id, n.label, n.node_type, dt.depth + 1
+                    FROM nodes n
+                    JOIN distinct_edges e ON n.id = e.target_id
+                    JOIN dep_tree dt ON e.source_id = dt.id
+                    WHERE dt.depth < ?
+                )
+            SELECT id, label, node_type, MIN(depth) AS depth
+            FROM dep_tree
+            GROUP BY id, label, node_type
+            ORDER BY depth, id;
         """
         with self._conn.read() as conn:
             rows = conn.execute(sql, (start_node_id, max_depth)).fetchall()
@@ -682,17 +689,24 @@ class GraphLogic:
             List of dicts: id, label, node_type, depth.
         """
         sql = """
-            WITH RECURSIVE rev_tree(id, label, node_type, depth) AS (
-                SELECT id, label, node_type, 0
-                FROM nodes WHERE id = ?
-                UNION ALL
-                SELECT n.id, n.label, n.node_type, rt.depth + 1
-                FROM nodes n
-                JOIN edges e ON n.id = e.source_id
-                JOIN rev_tree rt ON e.target_id = rt.id
-                WHERE rt.depth < ?
-            )
-            SELECT DISTINCT * FROM rev_tree ORDER BY depth;
+            WITH RECURSIVE
+                distinct_edges(source_id, target_id) AS (
+                    SELECT DISTINCT source_id, target_id FROM edges
+                ),
+                rev_tree(id, label, node_type, depth) AS (
+                    SELECT id, label, node_type, 0
+                    FROM nodes WHERE id = ?
+                    UNION
+                    SELECT n.id, n.label, n.node_type, rt.depth + 1
+                    FROM nodes n
+                    JOIN distinct_edges e ON n.id = e.source_id
+                    JOIN rev_tree rt ON e.target_id = rt.id
+                    WHERE rt.depth < ?
+                )
+            SELECT id, label, node_type, MIN(depth) AS depth
+            FROM rev_tree
+            GROUP BY id, label, node_type
+            ORDER BY depth, id;
         """
         with self._conn.read() as conn:
             rows = conn.execute(sql, (start_node_id, max_depth)).fetchall()

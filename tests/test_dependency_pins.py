@@ -123,16 +123,36 @@ def test_pyproject_spdx_metadata_build_requires_and_clean_core_deps():
         "rich",
         "packaging",
         "setuptools",
+        "tree-sitter",
+        "tree-sitter-python",
+        "tree-sitter-javascript",
+        "tree-sitter-typescript",
+        "tree-sitter-go",
+        "tree-sitter-rust",
     }
     core_names = {_norm_pkg_name(Requirement(dep).name) for dep in project["dependencies"]}
     assert not (core_names & forbidden_core), f"Deps proibidas em core: {core_names & forbidden_core}"
     assert {"chromadb", "mcp", "sentence-transformers", "python-dotenv", "starlette"} <= core_names
 
     extras = project.get("optional-dependencies", {})
-    for expected_extra in ("gemini", "openai", "qdrant", "dev", "all"):
+    for expected_extra in ("gemini", "openai", "qdrant", "ast", "dev", "all"):
         assert expected_extra in extras, f"Extra ausente em pyproject.toml: {expected_extra}"
 
+    expected_ast = {
+        "tree-sitter",
+        "tree-sitter-python",
+        "tree-sitter-javascript",
+        "tree-sitter-typescript",
+        "tree-sitter-go",
+        "tree-sitter-rust",
+    }
+    ast_reqs = {_norm_pkg_name(Requirement(dep).name) for dep in extras["ast"]}
+    assert ast_reqs == expected_ast, f"Extra 'ast' divergente: {ast_reqs}"
+    all_reqs = {_norm_pkg_name(Requirement(dep).name) for dep in extras["all"]}
+    assert expected_ast <= all_reqs, f"Extra 'all' deve incluir [ast]: {expected_ast - all_reqs}"
+
     dev_reqs = {_norm_pkg_name(Requirement(dep).name): Requirement(dep) for dep in extras["dev"]}
+    assert expected_ast <= set(dev_reqs), f"Extra 'dev' deve incluir [ast]: {expected_ast - set(dev_reqs)}"
     assert "packaging" in dev_reqs
     assert "setuptools" in dev_reqs
     assert Version("77.0.0") in dev_reqs["setuptools"].specifier
@@ -156,6 +176,12 @@ def test_requirements_txt_is_prod_only_and_requirements_dev_exists():
         "flake8",
         "mypy",
         "rich",
+        "tree-sitter",
+        "tree-sitter-python",
+        "tree-sitter-javascript",
+        "tree-sitter-typescript",
+        "tree-sitter-go",
+        "tree-sitter-rust",
     }
     assert not (set(prod_reqs) & forbidden_prod), (
         f"Ferramentas dev/dormentes em requirements.txt: {set(prod_reqs) & forbidden_prod}"
@@ -168,6 +194,10 @@ def test_requirements_txt_is_prod_only_and_requirements_dev_exists():
     assert any(d.strip() == "-r requirements.txt" for d in directives), (
         f"requirements-dev.txt deve incluir '-r requirements.txt'; directives={directives}"
     )
-    for expected_dev in ("pytest", "pytest-timeout", "flake8", "mypy", "rich", "packaging", "setuptools"):
+    for expected_dev in (
+        "pytest", "pytest-timeout", "flake8", "mypy", "rich", "packaging", "setuptools",
+        "tree-sitter", "tree-sitter-python", "tree-sitter-javascript",
+        "tree-sitter-typescript", "tree-sitter-go", "tree-sitter-rust",
+    ):
         assert expected_dev in dev_reqs, f"{expected_dev} ausente em requirements-dev.txt"
     assert Version("77.0.0") in dev_reqs["setuptools"].specifier

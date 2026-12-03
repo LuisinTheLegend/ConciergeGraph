@@ -69,6 +69,8 @@ class ParsedChunk:
     detected_tags: list[str] = field(default_factory=list)
     estimated_tokens: int = 0
     calls: list[str] = field(default_factory=list)
+    imports: list[str] = field(default_factory=list)
+    parse_quality: str = "AST"
     node_id: Optional[int] = None
     # Delta Cache fields — filled by orchestrator._detect_cached_chunks
     cached: bool = False
@@ -138,6 +140,8 @@ class FileParser:
     ) -> None:
         self._max_tokens = max_chunk_tokens
         self._armor = enable_prompt_armor
+        self._ts_parsers: dict[str, Optional[Any]] = {}
+        self._ts_missing_logged: set[str] = set()
 
     def parse(self, crawl_result: CrawlResult) -> list[ParsedChunk]:
         """Processes a file and returns its semantic chunks."""
@@ -176,83 +180,99 @@ class FileParser:
         return chunks
 
     def _get_tree_sitter_parser(self, ext: str) -> Optional[Any]:
+        ext = ext.lower()
+        if ext in self._ts_parsers:
+            return self._ts_parsers[ext]
+
         try:
             import tree_sitter
-            import ctypes
-            
-            # Setup ctypes helper to get pointer from capsule if needed
-            try:
-                ctypes.pythonapi.PyCapsule_GetPointer.restype = ctypes.c_void_p
-                ctypes.pythonapi.PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-            except Exception:
-                pass
-
-            def _get_lang_ptr(capsule_or_ptr):
-                if isinstance(capsule_or_ptr, int):
-                    return capsule_or_ptr
-                # If it's a PyCapsule, extract using ctypes
-                try:
-                    return ctypes.pythonapi.PyCapsule_GetPointer(capsule_or_ptr, b"tree_sitter.Language")
-                except Exception:
-                    try:
-                        return ctypes.pythonapi.PyCapsule_GetPointer(capsule_or_ptr, None)
-                    except Exception:
-                        return capsule_or_ptr
-
-            def _create_language(raw_lang, name):
-                if isinstance(raw_lang, tree_sitter.Language):
-                    return raw_lang
-                try:
-                    # Tries to instantiate passing the object directly (modern API)
-                    return tree_sitter.Language(raw_lang)
-                except TypeError:
-                    ptr = _get_lang_ptr(raw_lang)
-                    try:
-                        # Fallback passing the pointer
-                        return tree_sitter.Language(ptr)
-                    except TypeError:
-                        # Classic fallback (<=0.21)
-                        return tree_sitter.Language(ptr, name)
 
             if ext == ".py":
                 import tree_sitter_python
-                lang = _create_language(tree_sitter_python.language(), "python")
+                raw_lang = tree_sitter_python.language()
             elif ext in (".js", ".jsx", ".mjs", ".cjs"):
                 import tree_sitter_javascript
-                lang = _create_language(tree_sitter_javascript.language(), "javascript")
+                raw_lang = tree_sitter_javascript.language()
             elif ext == ".ts":
                 import tree_sitter_typescript
-                lang = _create_language(tree_sitter_typescript.language_typescript(), "typescript")
+                raw_lang = tree_sitter_typescript.language_typescript()
             elif ext == ".tsx":
                 import tree_sitter_typescript
-                lang = _create_language(tree_sitter_typescript.language_tsx(), "tsx")
+                raw_lang = tree_sitter_typescript.language_tsx()
             elif ext == ".go":
                 import tree_sitter_go
-                lang = _create_language(tree_sitter_go.language(), "go")
+                raw_lang = tree_sitter_go.language()
             elif ext == ".rs":
                 import tree_sitter_rust
-                lang = _create_language(tree_sitter_rust.language(), "rust")
+                raw_lang = tree_sitter_rust.language()
             else:
+                self._ts_parsers[ext] = None
                 return None
-            parser = tree_sitter.Parser()
+
+            lang = raw_lang if isinstance(raw_lang, tree_sitter.Language) else tree_sitter.Language(raw_lang)
             try:
-                parser.set_language(lang)
-            except AttributeError:
-                parser.language = lang
+                parser = tree_sitter.Parser(lang)
+            except TypeError:
+                parser = tree_sitter.Parser()
+                try:
+                    parser.language = lang
+                except AttributeError:
+                    parser.set_language(lang)
+
+            self._ts_parsers[ext] = parser
             return parser
+        except (ImportError, ModuleNotFoundError) as e:
+            if ext not in self._ts_missing_logged:
+                self._ts_missing_logged.add(ext)
+                logger.info(
+                    "tree-sitter parser unavailable for %s (%s). Install optional extra: pip install \"concierge-graph[ast]\"",
+                    ext,
+                    e,
+                )
+            self._ts_parsers[ext] = None
+            return None
         except Exception as e:
             logger.warning("Error loading tree-sitter parser for %s: %s", ext, e)
+            self._ts_parsers[ext] = None
             return None
+
+    @staticmethod
+    def _extract_go_receiver_type(method_node: Any) -> Optional[str]:
+        recv = method_node.child_by_field_name("receiver")
+        if not recv:
+            return None
+        stack = [recv]
+        while stack:
+            curr = stack.pop(0)
+            if curr.type == "type_identifier":
+                return curr.text.decode("utf-8", errors="replace")
+            stack.extend(curr.children)
+        return None
+
+    @staticmethod
+    def _extract_rust_impl_type(impl_node: Any) -> Optional[str]:
+        type_node = impl_node.child_by_field_name("type")
+        if not type_node:
+            return None
+        if type_node.type == "generic_type":
+            inner = type_node.child_by_field_name("type") or (type_node.children[0] if type_node.children else None)
+            if inner:
+                return inner.text.decode("utf-8", errors="replace")
+        if type_node.type == "scoped_type_identifier":
+            inner = type_node.child_by_field_name("name")
+            if inner:
+                return inner.text.decode("utf-8", errors="replace")
+        return type_node.text.decode("utf-8", errors="replace")
 
     def _get_node_definition_type(self, node: Any, ext: str) -> Optional[tuple[str, str]]:
         ntype = node.type
-        
+
         # Python
         if ext == ".py":
             if ntype == "class_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    return "class", name_node.text.decode('utf-8', errors='replace')
+                    return "class", name_node.text.decode("utf-8", errors="replace")
             elif ntype == "function_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node:
@@ -263,72 +283,77 @@ class FileParser:
                             is_method = True
                             break
                         parent = parent.parent
-                    return "method" if is_method else "function", name_node.text.decode('utf-8', errors='replace')
-                    
+                    return "method" if is_method else "function", name_node.text.decode("utf-8", errors="replace")
+
         # JS/TS
         elif ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
-            if ntype in ("class_declaration", "class"):
+            if ntype in ("class_declaration", "class", "interface_declaration", "type_alias_declaration"):
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    return "class", name_node.text.decode('utf-8', errors='replace')
+                    return "class", name_node.text.decode("utf-8", errors="replace")
             elif ntype in ("function_declaration", "generator_function_declaration"):
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    return "function", name_node.text.decode('utf-8', errors='replace')
+                    return "function", name_node.text.decode("utf-8", errors="replace")
             elif ntype == "method_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    return "method", name_node.text.decode('utf-8', errors='replace')
+                    return "method", name_node.text.decode("utf-8", errors="replace")
             elif ntype == "variable_declarator":
                 init_node = node.child_by_field_name("value") or node.child_by_field_name("init")
-                if init_node and init_node.type == "arrow_function":
+                if init_node and init_node.type in ("arrow_function", "function_expression", "function"):
                     name_node = node.child_by_field_name("name") or node.child(0)
-                    if name_node:
-                        return "function", name_node.text.decode('utf-8', errors='replace')
-                        
+                    if name_node and name_node.type == "identifier":
+                        return "function", name_node.text.decode("utf-8", errors="replace")
+
         # Go
         elif ext == ".go":
             if ntype == "function_declaration":
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    return "function", name_node.text.decode('utf-8', errors='replace')
+                    return "function", name_node.text.decode("utf-8", errors="replace")
             elif ntype == "method_declaration":
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    return "method", name_node.text.decode('utf-8', errors='replace')
+                    mname = name_node.text.decode("utf-8", errors="replace")
+                    recv_type = self._extract_go_receiver_type(node)
+                    return "method", f"{recv_type}.{mname}" if recv_type else mname
             elif ntype == "type_spec":
                 type_node = node.child_by_field_name("type")
-                if type_node and type_node.type == "struct_type":
+                if type_node and type_node.type in ("struct_type", "interface_type"):
                     name_node = node.child_by_field_name("name")
                     if name_node:
-                        return "class", name_node.text.decode('utf-8', errors='replace')
-                        
+                        return "class", name_node.text.decode("utf-8", errors="replace")
+
         # Rust
         elif ext == ".rs":
             if ntype == "function_item":
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    is_method = False
+                    fn_name = name_node.text.decode("utf-8", errors="replace")
                     parent = node.parent
                     while parent:
                         if parent.type == "impl_item":
-                            is_method = True
-                            break
+                            impl_type = self._extract_rust_impl_type(parent)
+                            return "method", f"{impl_type}.{fn_name}" if impl_type else fn_name
                         parent = parent.parent
-                    return "method" if is_method else "function", name_node.text.decode('utf-8', errors='replace')
+                    return "function", fn_name
             elif ntype in ("struct_item", "enum_item", "union_item", "trait_item"):
                 name_node = node.child_by_field_name("name")
                 if name_node:
-                    return "class", name_node.text.decode('utf-8', errors='replace')
-                    
+                    return "class", name_node.text.decode("utf-8", errors="replace")
+
         return None
 
     def _is_call_node(self, node: Any, ext: str) -> bool:
         ntype = node.type
         if ext == ".py" and ntype == "call":
             return True
-        elif ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs") and ntype == "call_expression":
-            return True
+        elif ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+            if ntype == "call_expression":
+                return True
+            if ext in (".jsx", ".tsx") and ntype in ("jsx_opening_element", "jsx_self_closing_element"):
+                return True
         elif ext == ".go" and ntype == "call_expression":
             return True
         elif ext == ".rs" and ntype in ("call_expression", "method_call_expression"):
@@ -336,42 +361,173 @@ class FileParser:
         return False
 
     def _get_callable_name(self, node: Any) -> str:
-        if node.type == "identifier" or node.type == "variable_declarator":
-            return node.text.decode('utf-8', errors='replace')
-        
+        if node.type in ("identifier", "variable_declarator", "field_identifier"):
+            return node.text.decode("utf-8", errors="replace")
+
         if node.type == "attribute":
             attr_node = node.child_by_field_name("attribute")
             if attr_node:
-                return attr_node.text.decode('utf-8', errors='replace')
-                
+                return attr_node.text.decode("utf-8", errors="replace")
+
         if node.type == "member_expression":
             prop_node = node.child_by_field_name("property")
             if prop_node:
-                return prop_node.text.decode('utf-8', errors='replace')
-                
-        if node.type == "selector_expression":
+                return prop_node.text.decode("utf-8", errors="replace")
+
+        if node.type in ("selector_expression", "field_expression"):
             field_node = node.child_by_field_name("field")
             if field_node:
-                return field_node.text.decode('utf-8', errors='replace')
-                
+                return field_node.text.decode("utf-8", errors="replace")
+
+        if node.type == "scoped_identifier":
+            name_node = node.child_by_field_name("name")
+            path_node = node.child_by_field_name("path")
+            if name_node:
+                name_txt = name_node.text.decode("utf-8", errors="replace")
+                if path_node:
+                    path_txt = path_node.text.decode("utf-8", errors="replace")
+                    last_seg = path_txt.split("::")[-1]
+                    if last_seg and last_seg not in ("self", "crate", "super"):
+                        return f"{last_seg}.{name_txt}"
+                return name_txt
+
         if node.children:
             for child in reversed(node.children):
                 if "identifier" in child.type:
-                    return child.text.decode('utf-8', errors='replace')
-        
-        return node.text.decode('utf-8', errors='replace')
+                    return child.text.decode("utf-8", errors="replace")
+
+        return node.text.decode("utf-8", errors="replace")
 
     def _get_call_name(self, node: Any, ext: str) -> Optional[str]:
+        if ext in (".jsx", ".tsx") and node.type in ("jsx_opening_element", "jsx_self_closing_element"):
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                raw_name = name_node.text.decode("utf-8", errors="replace").strip()
+                base = raw_name.split(".", 1)[0]
+                if base and base[0].isupper():
+                    return raw_name
+            return None
+
         if ext == ".rs" and node.type == "method_call_expression":
-            method_node = node.child_by_field_name("method")
+            method_node = node.child_by_field_name("name") or node.child_by_field_name("method")
             if method_node:
-                return method_node.text.decode('utf-8', errors='replace')
-                
+                return method_node.text.decode("utf-8", errors="replace")
+
         func_node = node.child_by_field_name("function")
         if func_node:
             return self._get_callable_name(func_node)
-            
+
         return None
+
+    @staticmethod
+    def _strip_quotes(text: str) -> str:
+        text = text.strip()
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"', "`"):
+            return text[1:-1]
+        return text
+
+    def _expand_rust_use(self, node: Any) -> list[str]:
+        ntype = node.type
+        if ntype in ("identifier", "crate", "self", "super"):
+            return [node.text.decode("utf-8", errors="replace")]
+        if ntype == "scoped_identifier":
+            return [node.text.decode("utf-8", errors="replace").replace(" ", "")]
+        if ntype == "use_as_clause":
+            path_node = node.child_by_field_name("path")
+            if path_node:
+                return self._expand_rust_use(path_node)
+            return []
+        if ntype == "use_wildcard":
+            raw = node.text.decode("utf-8", errors="replace").replace(" ", "")
+            prefix = raw.rstrip("*").rstrip(":")
+            return [prefix] if prefix else []
+        if ntype == "scoped_use_list":
+            path_node = node.child_by_field_name("path")
+            list_node = node.child_by_field_name("list")
+            if not list_node:
+                for ch in node.children:
+                    if ch.type == "use_list":
+                        list_node = ch
+                        break
+            prefix = path_node.text.decode("utf-8", errors="replace").replace(" ", "") if path_node else ""
+            out: list[str] = []
+            if list_node:
+                for sub in self._expand_rust_use(list_node):
+                    out.append(f"{prefix}::{sub}" if prefix else sub)
+            return out
+        if ntype == "use_list":
+            out = []
+            for ch in node.children:
+                if ch.type in ("{", "}", ","):
+                    continue
+                out.extend(self._expand_rust_use(ch))
+            return out
+        return []
+
+    def _extract_node_imports(self, node: Any, ext: str) -> list[str]:
+        ntype = node.type
+        imports: list[str] = []
+
+        if ext == ".py":
+            if ntype == "import_statement":
+                for ch in node.children:
+                    if ch.type == "dotted_name":
+                        imports.append(ch.text.decode("utf-8", errors="replace"))
+                    elif ch.type == "aliased_import":
+                        name_n = ch.child_by_field_name("name")
+                        if name_n:
+                            imports.append(name_n.text.decode("utf-8", errors="replace"))
+            elif ntype == "import_from_statement":
+                mod_node = node.child_by_field_name("module_name")
+                if mod_node:
+                    mod_txt = mod_node.text.decode("utf-8", errors="replace").strip()
+                    if mod_txt and set(mod_txt) == {"."}:
+                        for ch in node.children:
+                            if ch == mod_node:
+                                continue
+                            if ch.type == "dotted_name":
+                                imports.append(f"{mod_txt}{ch.text.decode('utf-8', errors='replace')}")
+                            elif ch.type == "aliased_import":
+                                name_n = ch.child_by_field_name("name")
+                                if name_n:
+                                    imports.append(f"{mod_txt}{name_n.text.decode('utf-8', errors='replace')}")
+                    elif mod_txt:
+                        imports.append(mod_txt)
+
+        elif ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+            if ntype in ("import_statement", "export_statement"):
+                src = node.child_by_field_name("source")
+                if src:
+                    val = self._strip_quotes(src.text.decode("utf-8", errors="replace"))
+                    if val:
+                        imports.append(val)
+            elif ntype == "call_expression":
+                func_node = node.child_by_field_name("function")
+                if func_node and func_node.text.decode("utf-8", errors="replace") == "require":
+                    args = node.child_by_field_name("arguments")
+                    if args:
+                        for ch in args.children:
+                            if ch.type == "string":
+                                val = self._strip_quotes(ch.text.decode("utf-8", errors="replace"))
+                                if val:
+                                    imports.append(val)
+                                break
+
+        elif ext == ".go":
+            if ntype == "import_spec":
+                path_node = node.child_by_field_name("path")
+                if path_node:
+                    val = self._strip_quotes(path_node.text.decode("utf-8", errors="replace"))
+                    if val:
+                        imports.append(val)
+
+        elif ext == ".rs":
+            if ntype == "use_declaration":
+                arg = node.child_by_field_name("argument")
+                if arg:
+                    imports.extend(self._expand_rust_use(arg))
+
+        return imports
 
     def _parse_with_tree_sitter(self, source: str, rel_path: str, file_hash: str, ext: str) -> list[ParsedChunk]:
         parser = self._get_tree_sitter_parser(ext)
@@ -381,29 +537,30 @@ class FileParser:
             elif ext in self._JS_EXTS:
                 return self._parse_javascript(source, rel_path, file_hash)
             return self._parse_raw(source, rel_path, file_hash, FileCategory.CODE)
-            
+
         try:
-            source_bytes = source.encode('utf-8')
+            source_bytes = source.encode("utf-8")
             tree = parser.parse(source_bytes)
             root = tree.root_node
-            
+
             if root.has_error:
                 logger.warning("Syntax error (AST has_error) in %s (RAW fallback)", rel_path)
                 return self._parse_raw(source, rel_path, file_hash, FileCategory.CODE)
-                
+
             definitions = []
             stack = [(root, False)]
             defn_stack = []
-            
+
             module_defn = {
                 "type": "module",
                 "name": "<module>",
                 "start_line": 1,
                 "end_line": source.count("\n") + 1,
                 "code": source,
-                "calls": set()
+                "calls": set(),
+                "imports": set(),
             }
-            
+
             while stack:
                 node, visited = stack.pop()
                 if visited:
@@ -416,12 +573,16 @@ class FileParser:
                                 if parent_defn["type"] == "class":
                                     parent_class = parent_defn["name"]
                                     break
-                            if parent_class and popped["type"] == "method":
+                            if parent_class and popped["type"] == "method" and "." not in popped["name"]:
                                 popped["name"] = f"{parent_class}.{popped['name']}"
                             definitions.append(popped)
                 else:
                     stack.append((node, True))
-                    
+
+                    extracted_imports = self._extract_node_imports(node, ext)
+                    if extracted_imports:
+                        module_defn["imports"].update(extracted_imports)
+
                     def_info = self._get_node_definition_type(node, ext)
                     if def_info:
                         dtype, dname = def_info
@@ -430,8 +591,8 @@ class FileParser:
                             "name": dname,
                             "start_line": node.start_point[0] + 1,
                             "end_line": node.end_point[0] + 1,
-                            "code": node.text.decode('utf-8', errors='replace'),
-                            "calls": set()
+                            "code": node.text.decode("utf-8", errors="replace"),
+                            "calls": set(),
                         }
                         defn_stack.append(defn)
                     elif self._is_call_node(node, ext):
@@ -441,18 +602,18 @@ class FileParser:
                                 defn_stack[-1]["calls"].add(call_name)
                             else:
                                 module_defn["calls"].add(call_name)
-                                
+
                     for child in reversed(node.children):
                         stack.append((child, False))
-                        
+
             definitions.append(module_defn)
-            
+
             chunks = []
             for i, defn in enumerate(definitions):
                 content = defn["code"]
                 armored = self._apply_prompt_armor(content)
                 tokens = self._estimate_tokens(content)
-                
+
                 if defn["type"] == "class":
                     ctype = ChunkType.CLASS
                 elif defn["type"] == "method":
@@ -463,7 +624,7 @@ class FileParser:
                     ctype = ChunkType.MODULE
                 else:
                     ctype = ChunkType.RAW
-                    
+
                 chunk = ParsedChunk(
                     content=content,
                     armored_content=armored,
@@ -476,11 +637,14 @@ class FileParser:
                     end_line=defn["end_line"],
                     symbol_name=defn["name"],
                     detected_tags=self._detect_tags(content, FileCategory.CODE),
-                    estimated_tokens=tokens
+                    estimated_tokens=tokens,
+                    parse_quality="AST",
                 )
                 chunk.calls = list(defn["calls"])
+                if ctype == ChunkType.MODULE:
+                    chunk.imports = sorted(defn.get("imports", set()))
                 chunks.append(chunk)
-                
+
         except Exception as e:
             logger.warning("Error processing AST with tree-sitter for %s (native/RAW fallback): %s", rel_path, e)
             if ext == ".py":
@@ -540,10 +704,24 @@ class FileParser:
         # Adds the module at the end to match the behavior of tree-sitter
         nodes_to_process.append((ChunkType.MODULE, "<module>", 1, len(lines) if lines else 1, tree))
 
-        # Maps calls using definition scope
+        # Maps calls using definition scope and collects module imports
         calls_map = {tree: set()}
+        module_imports: set[str] = set()
 
         def traverse_ast(n, current_defn):
+            if isinstance(n, ast.Import):
+                for alias in n.names:
+                    if alias.name:
+                        module_imports.add(alias.name)
+            elif isinstance(n, ast.ImportFrom):
+                prefix = "." * n.level if getattr(n, "level", 0) else ""
+                if n.module:
+                    module_imports.add(f"{prefix}{n.module}")
+                elif prefix:
+                    for alias in n.names:
+                        if alias.name:
+                            module_imports.add(f"{prefix}{alias.name}")
+
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 calls_map[n] = set()
                 for child in ast.iter_child_nodes(n):
@@ -562,6 +740,8 @@ class FileParser:
 
         traverse_ast(tree, tree)
 
+        sorted_imports = sorted(module_imports)
+
         for ctype, name, start, end, ast_node in nodes_to_process:
             if ctype == ChunkType.MODULE:
                 block_text = source.rstrip()
@@ -576,7 +756,17 @@ class FileParser:
 
             # If it exceeds max_tokens, subdivides (except module to simplify)
             if tokens > self._max_tokens and ctype != ChunkType.MODULE:
-                sub_chunks = self._split_oversized(block_text, rel_path, file_hash, ctype, name, start, chunk_idx)
+                sub_chunks = self._split_oversized(
+                    block_text,
+                    rel_path,
+                    file_hash,
+                    ctype,
+                    name,
+                    start,
+                    chunk_idx,
+                    category=FileCategory.CODE,
+                    parse_quality="AST",
+                )
                 # Copies calls to sub-chunks
                 for sc in sub_chunks:
                     sc.calls = calls
@@ -596,8 +786,11 @@ class FileParser:
                     symbol_name=name,
                     detected_tags=self._detect_tags(block_text, FileCategory.CODE),
                     estimated_tokens=tokens,
+                    parse_quality="AST",
                 )
                 chunk.calls = calls
+                if ctype == ChunkType.MODULE:
+                    chunk.imports = sorted_imports
                 chunks.append(chunk)
                 chunk_idx += 1
 
@@ -650,6 +843,7 @@ class FileParser:
                     symbol_name="<module>",
                     detected_tags=self._detect_tags(module_text, FileCategory.CODE),
                     estimated_tokens=self._estimate_tokens(module_text),
+                    parse_quality="DEGRADED",
                 ))
                 chunk_idx += 1
 
@@ -675,7 +869,17 @@ class FileParser:
             tokens = self._estimate_tokens(block_text)
 
             if tokens > self._max_tokens:
-                sub = self._split_oversized(block_text, rel_path, file_hash, ctype, name, line_no, chunk_idx)
+                sub = self._split_oversized(
+                    block_text,
+                    rel_path,
+                    file_hash,
+                    ctype,
+                    name,
+                    line_no,
+                    chunk_idx,
+                    category=FileCategory.CODE,
+                    parse_quality="DEGRADED",
+                )
                 chunks.extend(sub)
                 chunk_idx += len(sub)
             else:
@@ -692,6 +896,7 @@ class FileParser:
                     symbol_name=name,
                     detected_tags=self._detect_tags(block_text, FileCategory.CODE),
                     estimated_tokens=tokens,
+                    parse_quality="DEGRADED",
                 ))
                 chunk_idx += 1
 
@@ -745,6 +950,7 @@ class FileParser:
                 symbol_name="<document>",
                 detected_tags=self._detect_tags(source, FileCategory.DOC),
                 estimated_tokens=self._estimate_tokens(source),
+                parse_quality="STRUCTURED",
             )]
 
         # Content before the first header
@@ -765,6 +971,7 @@ class FileParser:
                     symbol_name="<preamble>",
                     detected_tags=[],
                     estimated_tokens=self._estimate_tokens(pre_text),
+                    parse_quality="STRUCTURED",
                 ))
                 chunk_idx += 1
 
@@ -786,7 +993,17 @@ class FileParser:
             tokens = self._estimate_tokens(section_text)
 
             if tokens > self._max_tokens:
-                sub = self._split_oversized(section_text, rel_path, file_hash, ChunkType.SECTION, section_name, line_no, chunk_idx)
+                sub = self._split_oversized(
+                    section_text,
+                    rel_path,
+                    file_hash,
+                    ChunkType.SECTION,
+                    section_name,
+                    line_no,
+                    chunk_idx,
+                    category=FileCategory.DOC,
+                    parse_quality="STRUCTURED",
+                )
                 chunks.extend(sub)
                 chunk_idx += len(sub)
             else:
@@ -803,6 +1020,7 @@ class FileParser:
                     symbol_name=section_name,
                     detected_tags=self._detect_tags(section_text, FileCategory.DOC),
                     estimated_tokens=tokens,
+                    parse_quality="STRUCTURED",
                 ))
                 chunk_idx += 1
 
@@ -830,10 +1048,21 @@ class FileParser:
                 symbol_name=Path(rel_path).name,
                 detected_tags=self._detect_tags(source, FileCategory.CONFIG),
                 estimated_tokens=tokens,
+                parse_quality="STRUCTURED",
             )]
 
         # Large config — split by size
-        return self._split_oversized(source, rel_path, file_hash, ChunkType.CONFIG, Path(rel_path).name, 1, 0)
+        return self._split_oversized(
+            source,
+            rel_path,
+            file_hash,
+            ChunkType.CONFIG,
+            Path(rel_path).name,
+            1,
+            0,
+            category=FileCategory.CONFIG,
+            parse_quality="STRUCTURED",
+        )
 
     # ===================================================================
     # RAW — Fallback
@@ -857,9 +1086,20 @@ class FileParser:
                 symbol_name=Path(rel_path).name,
                 detected_tags=self._detect_tags(source, category),
                 estimated_tokens=tokens,
+                parse_quality="DEGRADED",
             )]
 
-        return self._split_oversized(source, rel_path, file_hash, ChunkType.RAW, Path(rel_path).name, 1, 0)
+        return self._split_oversized(
+            source,
+            rel_path,
+            file_hash,
+            ChunkType.RAW,
+            Path(rel_path).name,
+            1,
+            0,
+            category=category,
+            parse_quality="DEGRADED",
+        )
 
     # ===================================================================
     # SPLIT OVERSIZED — subdivides large chunks
@@ -868,6 +1108,8 @@ class FileParser:
     def _split_oversized(
         self, text: str, rel_path: str, file_hash: str,
         chunk_type: ChunkType, base_name: str, base_line: int, start_idx: int,
+        category: FileCategory = FileCategory.CODE,
+        parse_quality: str = "AST",
     ) -> list[ParsedChunk]:
         """Subdivides a block that exceeds max_chunk_tokens into sub-chunks."""
         lines = text.splitlines(keepends=True)
@@ -893,12 +1135,13 @@ class FileParser:
                     chunk_index=chunk_idx,
                     source_file=rel_path,
                     file_hash=file_hash,
-                    category=FileCategory.CODE,
+                    category=category,
                     start_line=current_start,
                     end_line=current_start + len(current_lines) - 1,
                     symbol_name=f"{base_name}[{chunk_idx - start_idx}]",
-                    detected_tags=self._detect_tags(block, FileCategory.CODE),
+                    detected_tags=self._detect_tags(block, category),
                     estimated_tokens=self._estimate_tokens(block),
+                    parse_quality=parse_quality,
                 ))
                 chunk_idx += 1
                 current_start = base_line + i + 1
@@ -917,12 +1160,13 @@ class FileParser:
                     chunk_index=chunk_idx,
                     source_file=rel_path,
                     file_hash=file_hash,
-                    category=FileCategory.CODE,
+                    category=category,
                     start_line=current_start,
                     end_line=current_start + len(current_lines) - 1,
                     symbol_name=f"{base_name}[{chunk_idx - start_idx}]" if chunks else base_name,
-                    detected_tags=self._detect_tags(block, FileCategory.CODE),
+                    detected_tags=self._detect_tags(block, category),
                     estimated_tokens=self._estimate_tokens(block),
+                    parse_quality=parse_quality,
                 ))
 
         return chunks
