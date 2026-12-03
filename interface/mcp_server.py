@@ -100,6 +100,15 @@ graph_rag = None         # type: ignore[assignment]
 governor = None          # type: ignore[assignment]
 _gc = None               # type: ignore[assignment]
 
+_MCP_INSTRUCTIONS: str = (
+    "Grafo Concierge — Persistent Code & Memory Graph workflow:\n"
+    "1. Session start: call concierge_wakeup (accepts project UUID or folder_name) to restore Context Compass, commits, semantic facts, and core_memory.\n"
+    "2. Investigation: call concierge_search (use node_types=['CLASS','FUNCTION','METHOD'] to target code) and concierge_load before reading multiple files.\n"
+    "3. Durable memory: save architectural decisions with concierge_store_fact and permanent rules with concierge_set_memory.\n"
+    "4. Wrap-up: close milestones with concierge_commit (provide phase and updated_pointers).\n"
+    "5. Governance: starts in PLANNING (read-only); mutations require EXECUTION and destructive tools (delete_project, reset_collection) require MAINTENANCE via GRAFO_DEFAULT_STATE."
+)
+
 
 # ---------------------------------------------------------------------------
 # _mcp_handler — decorator for all _handle_* methods
@@ -209,7 +218,12 @@ class GrafoConciergeServer:
             graph_rag = GraphRAGEngine(db_manager)
 
         # Creates the FastMCP server
-        self._mcp = FastMCP("Grafo Concierge", host=host, port=port)
+        self._mcp = FastMCP(
+            "Grafo Concierge",
+            instructions=_MCP_INSTRUCTIONS,
+            host=host,
+            port=port,
+        )
         self._transport_sessions: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
         self._session_owner_tokens: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
         self._fallback_owner_token: str = secrets.token_hex(32)
@@ -488,7 +502,8 @@ class GrafoConciergeServer:
                 "Ingests a project from the filesystem into the Memory Graph. "
                 "Crawls the directory, parses files (AST/Semantic), "
                 "generates recursive summaries (L0/L1/L2), stores embeddings "
-                "and synchronizes SQLite + Qdrant. Returns complete report."
+                "and synchronizes SQLite and the active vector store (ChromaDB or Qdrant). "
+                "Returns complete report."
             ),
         )
         def concierge_mine(
@@ -512,10 +527,10 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_search",
             description=(
-                "Hybrid search in the Memory Graph combining vector similarity "
-                "(cosine), frequency (FTS5/BM25) and graph signals "
-                "(recency, centrality). Returns the most relevant chunks "
-                "ranked by hybrid score."
+                "Call before reading multiple files to run a hybrid search in the Memory Graph "
+                "combining vector similarity (cosine), frequency (FTS5/BM25), and graph signals "
+                "(recency, centrality). Use node_types (e.g., ['CLASS', 'FUNCTION', 'METHOD']) "
+                "to focus on code symbols."
             ),
         )
         def concierge_search(
@@ -525,6 +540,7 @@ class GrafoConciergeServer:
             node_type: Optional[str] = None,
             include_references: bool = False,
             all_wings: bool = False,
+            node_types: Optional[list[str]] = None,
         ) -> dict:
             """Hybrid search in the Memory Graph.
 
@@ -533,25 +549,26 @@ class GrafoConciergeServer:
                 project_identifier: UUID or name of the project for Strict Scoping.
                                    Optional when all_wings=True.
                 top_k: Maximum number of results (default: 10).
-                node_type: Optional filter for node type (FACT, SKILL, etc.).
+                node_type: Optional single filter for node type (FACT, CLASS, FUNCTION, etc.).
                 include_references: Include Reference Wings in scope.
                 all_wings: Search in all wings (ignores Strict Scoping).
+                node_types: Optional list of node types (e.g., ['CLASS', 'FUNCTION', 'METHOD']).
 
             Returns:
                 Dictionary with ranked results and metadata.
             """
             return server._handle_search(
                 query, project_identifier, top_k, node_type,
-                include_references, all_wings,
+                include_references, all_wings, node_types,
             )
 
         # --- concierge_commit ---
         @self._mcp.tool(
             name="concierge_commit",
             description=(
-                "Registers consolidated changes in the Memory Graph. "
-                "Writes to the commit_log table, updates recency of affected "
-                "nodes, and audits via Critical Reviewer."
+                "Call after completing a task or milestone to register consolidated changes "
+                "in the Memory Graph. Writes to the commit_log table and updates recency "
+                "of affected nodes."
             ),
         )
         def concierge_commit(
@@ -564,10 +581,10 @@ class GrafoConciergeServer:
             """Registers an audited memory commit.
 
             Args:
-                project_uuid: UUID of the project.
-                phase: Current phase (planning, build, done, review).
+                project_uuid: Project UUID or folder_name.
+                phase: Current phase (e.g., "planning", "build", "review", "done").
                 technical_changes: Description of the technical changes.
-                updated_pointers: List of updated pointers.
+                updated_pointers: List of updated pointers (e.g., ["core/middleware.py", "tests/test_x.py"]).
                 node_ids: IDs of the affected nodes (updates recency).
 
             Returns:
@@ -607,8 +624,8 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_wakeup",
             description=(
-                "Reactivates agent consciousness for a project. "
-                "Returns the Context Compass, Reference Wings, "
+                "Call at the start of every session to reactivate agent consciousness for a project. "
+                "Accepts project UUID or folder_name and returns the Context Compass, Reference Wings, "
                 "latest commits, statistics, semantic facts, and core memory blocks."
             ),
         )
@@ -616,7 +633,7 @@ class GrafoConciergeServer:
             """Agent consciousness reactivation.
 
             Args:
-                project_uuid: UUID of the project.
+                project_uuid: Project UUID or folder_name.
 
             Returns:
                 Dictionary with Compass, Wings, commits, stats, semantic facts, and core memory blocks.
@@ -627,15 +644,15 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_resume",
             description=(
-                "Returns the Context Compass (concise summary) "
-                "of the project. Ideal for system prompt injection."
+                "Returns the Context Compass (concise summary) of the project. "
+                "Accepts project UUID or folder_name. Ideal for system prompt injection."
             ),
         )
         def concierge_resume(project_uuid: str) -> dict:
             """Context Compass of the project.
 
             Args:
-                project_uuid: UUID of the project.
+                project_uuid: Project UUID or folder_name.
 
             Returns:
                 Dictionary with summary and basic statistics.
@@ -666,8 +683,8 @@ class GrafoConciergeServer:
             name="concierge_status",
             description=(
                 "Returns health status of Grafo Concierge: "
-                "project statistics, Qdrant health, latest Janitor "
-                "report and pipeline metrics."
+                "project statistics, active vector store (ChromaDB or Qdrant) health, "
+                "governance state, LLM status, and latest Janitor report."
             ),
         )
         def concierge_status(
@@ -676,7 +693,7 @@ class GrafoConciergeServer:
             """System health status.
 
             Args:
-                project_uuid: UUID of the project (optional). If omitted,
+                project_uuid: Project UUID or folder_name (optional). If omitted,
                               returns global status.
 
             Returns:
@@ -1303,6 +1320,7 @@ class GrafoConciergeServer:
         node_type: Optional[str],
         include_references: bool,
         all_wings: bool,
+        node_types: Optional[list[str]] = None,
     ) -> dict:
         """Handler for concierge_search — delegates to Facade."""
         t0 = time.perf_counter()
@@ -1329,6 +1347,7 @@ class GrafoConciergeServer:
                 include_references=include_references,
                 all_wings=all_wings,
                 node_type=node_type,
+                node_types=node_types,
             )
 
             # Enriches with node data for MCP response
@@ -1395,8 +1414,9 @@ class GrafoConciergeServer:
         node_ids: Optional[list[int]],
     ) -> dict:
         """Handler for concierge_commit — delegates to Facade."""
+        resolved_uuid = self._resolve_project_identifier(project_uuid)
         commit_id = self._gc.commit_memory(
-            project_uuid=project_uuid,
+            project_uuid=resolved_uuid,
             phase=phase,
             technical_changes=technical_changes,
             updated_pointers=updated_pointers,
@@ -1404,12 +1424,12 @@ class GrafoConciergeServer:
         )
         logger.info(
             "concierge_commit OK: id=%d, project=%s, phase='%s'",
-            commit_id, project_uuid, phase,
+            commit_id, resolved_uuid, phase,
         )
         return {
             "success": True,
             "commit_id": commit_id,
-            "project_uuid": project_uuid,
+            "project_uuid": resolved_uuid,
             "phase": phase,
         }
 
@@ -1420,9 +1440,10 @@ class GrafoConciergeServer:
     @_mcp_handler("concierge_wakeup")
     def _handle_wakeup(self, project_uuid: str) -> dict:
         """Handler for concierge_wakeup — delegates to Facade."""
-        result = self._gc.wake_up(project_uuid)
+        resolved_uuid = self._resolve_project_identifier(project_uuid)
+        result = self._gc.wake_up(resolved_uuid)
         result["success"] = True
-        logger.info("concierge_wakeup OK: project=%s", project_uuid)
+        logger.info("concierge_wakeup OK: project=%s", resolved_uuid)
         return result
 
     # ===================================================================
@@ -1432,13 +1453,14 @@ class GrafoConciergeServer:
     @_mcp_handler("concierge_resume")
     def _handle_resume(self, project_uuid: str) -> dict:
         """Handler for concierge_resume — delegates to Facade."""
-        resume = self._gc.get_resume(project_uuid)
-        project = self._gc.store.get_project(project_uuid)
-        stats = self._gc.store.get_project_stats(project_uuid)
-        logger.info("concierge_resume OK: project=%s", project_uuid)
+        resolved_uuid = self._resolve_project_identifier(project_uuid)
+        resume = self._gc.get_resume(resolved_uuid)
+        project = self._gc.store.get_project(resolved_uuid)
+        stats = self._gc.store.get_project_stats(resolved_uuid)
+        logger.info("concierge_resume OK: project=%s", resolved_uuid)
         return {
             "success": True,
-            "project_uuid": project_uuid,
+            "project_uuid": resolved_uuid,
             "folder_name": project.get("folder_name", ""),
             "primary_wing": project.get("primary_wing", "geral"),
             "resume": resume,
@@ -1460,9 +1482,113 @@ class GrafoConciergeServer:
     # HANDLER: concierge_status
     # ===================================================================
 
+    @staticmethod
+    def _safe_raw_attr(obj: Any, name: str) -> Any:
+        """Reads an attribute or property without triggering MagicMock child creation."""
+        if obj is None:
+            return None
+        try:
+            obj_dict = object.__getattribute__(obj, "__dict__")
+            if name in obj_dict:
+                return obj_dict[name]
+        except AttributeError:
+            pass
+        cls_attr = getattr(type(obj), name, None)
+        if isinstance(cls_attr, property):
+            try:
+                return getattr(obj, name)
+            except Exception:
+                return None
+        return None
+
+    def _inspect_vector_store_status(self) -> dict:
+        """Collects active vector store health defensively without touching secrets."""
+        vector = self._safe_raw_attr(self._gc, "vector")
+        if vector is None:
+            vector = self._safe_raw_attr(self._gc, "_vector")
+        backend = type(vector).__name__ if vector is not None else "none"
+        avail_raw = self._safe_raw_attr(vector, "_available")
+        if isinstance(avail_raw, (bool, int)):
+            available = bool(avail_raw)
+        else:
+            conn_raw = self._safe_raw_attr(vector, "_connected")
+            available = bool(conn_raw) if isinstance(conn_raw, (bool, int)) else False
+        lightweight_mode = (
+            os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").strip().lower() == "true"
+        )
+        return {
+            "backend": backend,
+            "available": available,
+            "lightweight_mode": lightweight_mode,
+        }
+
+    def _inspect_llm_status(self) -> dict:
+        """Collects LLM adapter status defensively without ever exposing API keys."""
+        ingestion = self._safe_raw_attr(self._gc, "_ingestion")
+        if ingestion is None:
+            ingestion = self._safe_raw_attr(self._gc, "ingestion")
+        summarizer = self._safe_raw_attr(ingestion, "_summarizer")
+        if summarizer is None:
+            summarizer = self._safe_raw_attr(ingestion, "summarizer")
+        llm = self._safe_raw_attr(summarizer, "_llm")
+        if llm is None:
+            llm = self._safe_raw_attr(summarizer, "llm_adapter")
+        if llm is None:
+            sem = self._safe_raw_attr(self._gc, "_semantic_extractor")
+            llm = self._safe_raw_attr(sem, "_llm")
+
+        if llm is not None:
+            enabled = self._safe_raw_attr(llm, "is_enabled")
+            if not isinstance(enabled, bool):
+                enabled = self._safe_raw_attr(llm, "_is_enabled")
+            provider = self._safe_raw_attr(llm, "provider")
+            if not isinstance(provider, str):
+                provider = self._safe_raw_attr(llm, "_provider")
+            model = self._safe_raw_attr(llm, "model_name")
+            if not isinstance(model, str):
+                model = self._safe_raw_attr(llm, "_model_name")
+            if isinstance(enabled, bool) and isinstance(provider, str) and isinstance(model, str):
+                return {
+                    "enabled": enabled,
+                    "provider": provider,
+                    "model": model,
+                }
+
+        from ingestion.summarizer import (
+            _PROVIDER_KEY_ENV_VARS,
+            _resolve_effective_api_key,
+            resolve_llm_provider,
+        )
+
+        model = os.environ.get("GRAFO_LLM_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
+        explicit_provider = os.environ.get("GRAFO_LLM_PROVIDER", "")
+        base_url = os.environ.get("GRAFO_LLM_BASE_URL", "")
+        api_key = os.environ.get("GRAFO_LLM_API_KEY", "")
+        provider = resolve_llm_provider(
+            model_name=model,
+            api_key=api_key or None,
+            base_url=base_url or None,
+            explicit=explicit_provider or None,
+        )
+        if provider == "disabled":
+            enabled = False
+        elif provider in _PROVIDER_KEY_ENV_VARS:
+            enabled = bool(_resolve_effective_api_key(provider, api_key or None))
+        else:
+            enabled = True
+        return {
+            "enabled": bool(enabled),
+            "provider": str(provider),
+            "model": str(model),
+        }
+
     @_mcp_handler("concierge_status")
     def _handle_status(self, project_uuid: Optional[str]) -> dict:
         """Handler for concierge_status — delegates to Facade + components."""
+        resolved_uuid: Optional[str] = None
+        if project_uuid:
+            resolved_uuid = self._resolve_project_identifier(project_uuid)
+
         status: dict = {
             "success": True,
             "system": f"Grafo Concierge v{_get_version()}",
@@ -1495,14 +1621,35 @@ class GrafoConciergeServer:
         else:
             status["components"]["janitor"] = {"status": "not_configured"}
 
-        # --- Project Stats (if UUID provided) ---
-        if project_uuid:
+        # --- Governance ---
+        try:
+            session_id = self._resolve_transport_session_id()
+        except Exception:
+            session_id = "default"
+        status["components"]["governance"] = {
+            "default_state": getattr(self._governor, "default_state", "PLANNING"),
+            "max_state": getattr(self._governor, "max_state", "PLANNING"),
+            "session_state": (
+                self._governor.get_session_state(session_id)
+                if hasattr(self._governor, "get_session_state")
+                else "PLANNING"
+            ),
+        }
+
+        # --- Vector Store ---
+        status["components"]["vector_store"] = self._inspect_vector_store_status()
+
+        # --- LLM ---
+        status["components"]["llm"] = self._inspect_llm_status()
+
+        # --- Project Stats (if UUID/name provided) ---
+        if resolved_uuid:
             try:
-                project_status = self._gc.status(project_uuid)
+                project_status = self._gc.status(resolved_uuid)
                 status["project"] = project_status
             except Exception as e:
                 status["project"] = {
-                    "uuid": project_uuid,
+                    "uuid": resolved_uuid,
                     "error": str(e),
                 }
 

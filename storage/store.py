@@ -663,10 +663,18 @@ class SqliteStore:
         """Recency score: max(e^(-λ×t), 0.01)."""
         return self._logic.compute_recency_score(node_id)
 
-    def fts_search(self, query: str, project_uuid: Optional[str] = None,
-                   node_type: Optional[str] = None, limit: int = 20) -> list[dict]:
+    def fts_search(
+        self,
+        query: str,
+        project_uuid: Optional[str] = None,
+        node_type: Optional[str] = None,
+        limit: int = 20,
+        node_types: Optional[list[str]] = None,
+    ) -> list[dict]:
         """FTS5 search with normalized BM25 (concierge_search - frequency component)."""
-        return self._logic.fts_search(query, project_uuid, node_type, limit)
+        return self._logic.fts_search(
+            query, project_uuid, node_type, limit, node_types=node_types
+        )
 
     def hybrid_search_score(self, node_id: int, vector_score: float, fts_score: float) -> dict:
         """Individual hybrid score: 0.50×vet + 0.25×fts + 0.25×max(rec,cent)."""

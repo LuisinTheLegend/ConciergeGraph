@@ -406,6 +406,29 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _resolve_boot_llm_summary() -> tuple[str, str, bool]:
+    """Resolves (model, provider, enabled) for the startup banner without exposing secrets."""
+    from ingestion.summarizer import (
+        _PROVIDER_KEY_ENV_VARS,
+        _resolve_effective_api_key,
+        resolve_llm_provider,
+    )
+
+    provider = resolve_llm_provider(
+        model_name=LLM_MODEL,
+        api_key=LLM_API_KEY or None,
+        base_url=LLM_BASE_URL or None,
+        explicit=LLM_PROVIDER or None,
+    )
+    if provider == "disabled":
+        enabled = False
+    elif provider in _PROVIDER_KEY_ENV_VARS:
+        enabled = bool(_resolve_effective_api_key(provider, LLM_API_KEY or None))
+    else:
+        enabled = True
+    return LLM_MODEL, provider, enabled
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     """Main entry point of Grafo Concierge."""
     args = parse_args(_resolve_cli_argv(argv))
@@ -418,13 +441,19 @@ def main(argv: Optional[list[str]] = None) -> None:
     if transport == "stdio":
         decouple_stdin_from_fd0()
 
+    governance_default = os.environ.get("GRAFO_DEFAULT_STATE", "PLANNING").strip().upper() or "PLANNING"
+    lightweight_active = os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").strip().lower() == "true"
+    llm_model, llm_provider, llm_enabled = _resolve_boot_llm_summary()
+
     logger.info("=" * 60)
     logger.info("  Grafo Concierge v%s — Absolute Solidity", _get_package_version())
     logger.info("=" * 60)
     logger.info("  DB:       %s", DB_PATH)
     logger.info("  ChromaDB: %s (%s)", CHROMA_PATH, CHROMA_COLLECTION)
     logger.info("  Embedding: %s", EMBEDDING_MODEL)
-    logger.info("  LLM:      %s", LLM_MODEL)
+    logger.info("  LLM:      %s (provider=%s, enabled=%s)", llm_model, llm_provider, llm_enabled)
+    logger.info("  Governance: default=%s", governance_default)
+    logger.info("  Lightweight: %s", lightweight_active)
     logger.info("  Janitor:  %ds", JANITOR_INTERVAL)
     logger.info("  Transport: %s", transport)
     logger.info("  Log Level: %s", LOG_LEVEL)

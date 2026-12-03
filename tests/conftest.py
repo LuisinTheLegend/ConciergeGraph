@@ -198,6 +198,15 @@ def pytest_collection_finish(session):
 
 
 @pytest.fixture(autouse=True, scope="function")
+def isolate_test_storage_env(monkeypatch, tmp_path):
+    """Isola GRAFO_DB_PATH e GRAFO_CHROMA_PATH em diretório temporário por teste."""
+    db_dir = tmp_path / "grafo_test_data"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GRAFO_DB_PATH", str(db_dir / "concierge.db"))
+    monkeypatch.setenv("GRAFO_CHROMA_PATH", str(db_dir / "chroma"))
+
+
+@pytest.fixture(autouse=True, scope="function")
 def check_mcp_globals_leak_function():
     """Garante que nenhum teste de função vaze ou altere por identidade globais em mcp_server ou desvincule pacotes."""
     before_mcp = _capture_mcp_snapshot()

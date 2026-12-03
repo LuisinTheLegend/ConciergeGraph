@@ -37,6 +37,7 @@ from typing import Any, Optional
 
 from core.config import ConciergeConfig, DEFAULT_CONFIG
 from core.project_index import ProjectIndex
+from storage.logic import _normalize_node_types
 from storage.store import SqliteStore
 from storage.vector_store import ChromaVectorStore, EmbeddingManager
 
@@ -84,6 +85,7 @@ class HybridSearchEngine:
         all_wings: bool = False,
         node_type: Optional[str] = None,
         enable_probabilistic: bool = False,
+        node_types: Optional[list[str]] = None,
     ) -> list[dict]:
         """Executes the complete Hybrid Search v4.
 
@@ -97,6 +99,8 @@ class HybridSearchEngine:
             include_references: Include Reference Wings in scope.
             all_wings: Search in all wings (ignores Strict Scoping).
             node_type: Surgical filter (FACT, SKILL, INSIGHT, etc.).
+            enable_probabilistic: Archived in V4; must be False.
+            node_types: Optional list of allowed node types (combined with node_type).
 
         Returns:
             List of dicts with final_score and complete breakdown,
@@ -123,11 +127,14 @@ class HybridSearchEngine:
         if top_k is None:
             top_k = self._config.search_top_k
 
+        allowed_types = _normalize_node_types(node_type=node_type, node_types=node_types)
+        allowed_types_set = set(allowed_types)
+
         logger.info(
             "Hybrid Search v4: query='%.50s...', project=%s, top_k=%d, "
-            "refs=%s, all_wings=%s, node_type=%s",
+            "refs=%s, all_wings=%s, node_type=%s, node_types=%s",
             query, project_uuid, top_k,
-            include_references, all_wings, node_type,
+            include_references, all_wings, node_type, allowed_types or None,
         )
 
         # --- STEP 1: STRICT SCOPING ---
@@ -147,13 +154,20 @@ class HybridSearchEngine:
         query_embedding = self._embedder.embed(query)
         if query_embedding is None:
             logger.error("Semantic Fallback: query embedding failed. Returning FTS-only.")
-            return self._fts_only_fallback(query, project_uuid, node_type, top_k)
+            return self._fts_only_fallback(
+                query,
+                project_uuid,
+                node_type,
+                top_k,
+                node_types=allowed_types or None,
+            )
 
         # --- STEP 3: VECTOR SEARCH ---
+        vector_top_k = max(top_k * 5, 50) if allowed_types else top_k * 5
         vector_results = self._vector.search(
             query_embedding=query_embedding,
             project_uuids=scoped_uuids,
-            top_k=top_k * 5,  # Searches 5x to ensure sufficient candidate coverage across types
+            top_k=vector_top_k,  # Ensures sufficient candidate coverage across node types
         )
 
         logger.debug("Vector search returned %d candidates.", len(vector_results))
@@ -171,6 +185,7 @@ class HybridSearchEngine:
             project_uuid=project_uuid,
             node_type=node_type,
             limit=self._config.fts_limit,
+            node_types=allowed_types or None,
         )
 
         logger.debug("FTS5 search returned %d candidates.", len(fts_results))
@@ -194,13 +209,13 @@ class HybridSearchEngine:
         if hasattr(self._store, "get_node_types_batch"):
             node_types_map = self._store.get_node_types_batch(all_node_ids)
 
-        if node_type:
+        if allowed_types_set:
             filtered_ids = {
                 nid for nid in all_node_ids
-                if node_types_map.get(nid) == node_type
+                if (node_types_map.get(nid) or "").upper() in allowed_types_set
             }
             if not filtered_ids:
-                logger.info("No candidates matched requested node_type: %s", node_type)
+                logger.info("No candidates matched requested node types: %s", allowed_types)
                 return []
             all_node_ids = filtered_ids
 
@@ -243,6 +258,7 @@ class HybridSearchEngine:
         project_uuid: str,
         node_type: Optional[str],
         top_k: int,
+        node_types: Optional[list[str]] = None,
     ) -> list[dict]:
         """Fallback: returns results from FTS5 only.
 
@@ -251,16 +267,23 @@ class HybridSearchEngine:
         """
         logger.warning("FTS-only fallback active — results without vector component.")
 
+        allowed_types = _normalize_node_types(node_type=node_type, node_types=node_types)
         fts_results = self._store.fts_search(
             query=query,
             project_uuid=project_uuid,
             node_type=node_type,
             limit=top_k,
+            node_types=allowed_types or None,
         )
 
         if not fts_results:
             return []
 
+        fts_node_types = {
+            fr["id"]: fr["node_type"]
+            for fr in fts_results
+            if fr.get("id") is not None and fr.get("node_type") is not None
+        }
         candidates = [
             {
                 "node_id": fr["id"],
@@ -273,4 +296,9 @@ class HybridSearchEngine:
 
         scored = self._store.hybrid_search_score_batch(candidates)
         scored.sort(key=lambda x: x.get("score_final", 0), reverse=True)
-        return scored[:top_k]
+        final = scored[:top_k]
+        for res in final:
+            nid = res.get("node_id")
+            if nid in fts_node_types:
+                res["node_type"] = fts_node_types[nid]
+        return final

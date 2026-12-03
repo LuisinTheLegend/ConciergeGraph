@@ -30,6 +30,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger("grafo-concierge.logic")
 
 
+def _normalize_node_types(
+    node_type: Optional[str] = None,
+    node_types: Optional[list[str]] = None,
+) -> list[str]:
+    """Combines node_type and node_types into a sorted deduplicated uppercase list."""
+    collected: set[str] = set()
+    if node_type and isinstance(node_type, str) and node_type.strip():
+        collected.add(node_type.strip().upper())
+    if node_types:
+        for item in node_types:
+            if isinstance(item, str) and item.strip():
+                collected.add(item.strip().upper())
+    return sorted(collected)
+
+
 # ---------------------------------------------------------------------------
 # Specific exceptions for the intelligence module
 # ---------------------------------------------------------------------------
@@ -404,6 +419,7 @@ class GraphLogic:
         project_uuid: Optional[str] = None,
         node_type: Optional[str] = None,
         limit: int = 20,
+        node_types: Optional[list[str]] = None,
     ) -> list[dict]:
         """Text search via FTS5 with BM25 normalized to [0, 1].
 
@@ -438,9 +454,14 @@ class GraphLogic:
         if project_uuid:
             sql_base += " AND n.project_uuid = ?"
             params_base.append(project_uuid)
-        if node_type:
+        allowed_types = _normalize_node_types(node_type=node_type, node_types=node_types)
+        if len(allowed_types) == 1:
             sql_base += " AND n.node_type = ?"
-            params_base.append(node_type)
+            params_base.append(allowed_types[0])
+        elif len(allowed_types) > 1:
+            placeholders = ", ".join("?" for _ in allowed_types)
+            sql_base += f" AND n.node_type IN ({placeholders})"
+            params_base.extend(allowed_types)
         sql_base += " ORDER BY rank LIMIT ?"
         params_base.append(limit)
 

@@ -268,6 +268,7 @@ class GrafoConcierge:
         include_references: bool = False,
         all_wings: bool = False,
         node_type: Optional[str] = None,
+        node_types: Optional[list[str]] = None,
     ) -> list[dict]:
         """Hybrid Search v4 — Complete Pipeline.
 
@@ -281,6 +282,7 @@ class GrafoConcierge:
             include_references: Include Reference Wings.
             all_wings: Search in all wings.
             node_type: Surgical filter by node type.
+            node_types: Optional list of allowed node types (combined with node_type).
 
         Returns:
             List of dicts with final_score and breakdown, sorted DESC.
@@ -292,6 +294,7 @@ class GrafoConcierge:
             include_references=include_references,
             all_wings=all_wings,
             node_type=node_type,
+            node_types=node_types,
         )
 
     # ===================================================================
