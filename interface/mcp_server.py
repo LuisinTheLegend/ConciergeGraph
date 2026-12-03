@@ -102,10 +102,10 @@ _gc = None               # type: ignore[assignment]
 
 _MCP_INSTRUCTIONS: str = (
     "Grafo Concierge — Persistent Code & Memory Graph workflow:\n"
-    "1. Session start: call concierge_wakeup (accepts project UUID or folder_name) to restore Context Compass, commits, semantic facts, and core_memory.\n"
+    "1. Session start: call concierge_wakeup (accepts project UUID or folder_name) to restore Context Compass, ast_skeleton, commits, semantic facts, and core_memory.\n"
     "2. Investigation: call concierge_search (use node_types=['CLASS','FUNCTION','METHOD'] to target code) and concierge_load before reading multiple files.\n"
     "3. Durable memory: save architectural decisions with concierge_store_fact and permanent rules with concierge_set_memory.\n"
-    "4. Wrap-up: close milestones with concierge_commit (provide phase and updated_pointers).\n"
+    "4. Wrap-up: close milestones with concierge_commit (provide phase, updated_pointers, and optional node_summaries for $0 write-back).\n"
     "5. Governance: starts in PLANNING (read-only); mutations require EXECUTION and destructive tools (delete_project, reset_collection) require MAINTENANCE via GRAFO_DEFAULT_STATE."
 )
 
@@ -578,8 +578,8 @@ class GrafoConciergeServer:
             name="concierge_commit",
             description=(
                 "Call after completing a task or milestone to register consolidated changes "
-                "in the Memory Graph. Writes to the commit_log table and updates recency "
-                "of affected nodes."
+                "in the Memory Graph. Writes to the commit_log table, updates recency "
+                "of affected nodes, and optionally persists 1-line architectural node_summaries ($0 write-back)."
             ),
         )
         def concierge_commit(
@@ -588,6 +588,7 @@ class GrafoConciergeServer:
             technical_changes: str,
             updated_pointers: list[str],
             node_ids: Optional[list[int]] = None,
+            node_summaries: Optional[dict[str, str]] = None,
         ) -> dict:
             """Registers an audited memory commit.
 
@@ -597,13 +598,14 @@ class GrafoConciergeServer:
                 technical_changes: Description of the technical changes.
                 updated_pointers: List of updated pointers (e.g., ["core/middleware.py", "tests/test_x.py"]).
                 node_ids: IDs of the affected nodes (updates recency).
+                node_summaries: Optional map of file path or node label to concise 1-line architectural summary (e.g., {"core/middleware.py": "Facade orchestrating wakeup, search, and commits"}) for $0 write-back.
 
             Returns:
-                Dictionary with commit ID and status.
+                Dictionary with commit ID, status, and summaries_updated count.
             """
             return server._handle_commit(
                 project_uuid, phase, technical_changes,
-                updated_pointers, node_ids,
+                updated_pointers, node_ids, node_summaries,
             )
 
         # --- concierge_set_state ---
@@ -637,7 +639,8 @@ class GrafoConciergeServer:
             description=(
                 "Call at the start of every session to reactivate agent consciousness for a project. "
                 "Accepts project UUID or folder_name and returns the Context Compass, Reference Wings, "
-                "latest commits, statistics, semantic facts, and core memory blocks."
+                "latest commits, statistics, semantic facts, core memory blocks, and ast_skeleton "
+                "($0 architectural overview of modules and top symbols)."
             ),
         )
         def concierge_wakeup(project_uuid: str) -> dict:
@@ -647,7 +650,7 @@ class GrafoConciergeServer:
                 project_uuid: Project UUID or folder_name.
 
             Returns:
-                Dictionary with Compass, Wings, commits, stats, semantic facts, and core memory blocks.
+                Dictionary with Compass, Wings, commits, stats, semantic facts, core memory blocks, and ast_skeleton.
             """
             return server._handle_wakeup(project_uuid)
 
@@ -1433,26 +1436,46 @@ class GrafoConciergeServer:
         phase: str,
         technical_changes: str,
         updated_pointers: list[str],
-        node_ids: Optional[list[int]],
+        node_ids: Optional[list[int]] = None,
+        node_summaries: Optional[dict[str, str]] = None,
     ) -> dict:
         """Handler for concierge_commit — delegates to Facade."""
         resolved_uuid = self._resolve_project_identifier(project_uuid)
+
+        applied_ids: list[int] = []
+        if technical_changes and updated_pointers and node_summaries and hasattr(self._gc, "apply_node_summaries"):
+            applied_ids = self._gc.apply_node_summaries(resolved_uuid, node_summaries)
+
+        merged_node_ids: Optional[list[int]]
+        if applied_ids or node_ids:
+            seen: set[int] = set()
+            merged: list[int] = []
+            for nid in list(node_ids or []) + applied_ids:
+                if nid not in seen:
+                    seen.add(nid)
+                    merged.append(nid)
+            merged_node_ids = merged
+        else:
+            merged_node_ids = node_ids
+
         commit_id = self._gc.commit_memory(
             project_uuid=resolved_uuid,
             phase=phase,
             technical_changes=technical_changes,
             updated_pointers=updated_pointers,
-            node_ids=node_ids,
+            node_ids=merged_node_ids,
+            node_summaries=None,
         )
         logger.info(
-            "concierge_commit OK: id=%d, project=%s, phase='%s'",
-            commit_id, resolved_uuid, phase,
+            "concierge_commit OK: id=%d, project=%s, phase='%s', summaries_updated=%d",
+            commit_id, resolved_uuid, phase, len(applied_ids),
         )
         return {
             "success": True,
             "commit_id": commit_id,
             "project_uuid": resolved_uuid,
             "phase": phase,
+            "summaries_updated": len(applied_ids),
         }
 
     # ===================================================================

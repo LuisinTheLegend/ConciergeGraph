@@ -352,6 +352,124 @@ class SqliteStore:
             "edges": [dict(r) for r in edge_rows]
         }
 
+    def get_project_ast_skeleton_data(
+        self,
+        project_uuid: str,
+        max_modules: int = 15,
+        max_super_nodes: int = 8,
+    ) -> dict:
+        """Returns lightweight AST skeleton inputs for zero-cost wakeup context.
+
+        Never loads full ``content`` for all nodes: projects only metadata and
+        ``substr(n.content, 1, 400) AS content_head`` for top super-nodes.
+        """
+        limit_modules = max(0, int(max_modules))
+        limit_symbols = max(0, int(max_super_nodes))
+
+        with self._conn_mgr.read() as conn:
+            total_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM nodes
+                WHERE project_uuid = ?
+                  AND status = 'ACTIVE'
+                  AND (node_type = 'MODULE' OR type = 'module')
+                """,
+                (project_uuid,),
+            ).fetchone()
+            total_modules = int(total_row["cnt"]) if total_row else 0
+
+            module_rows = conn.execute(
+                """
+                SELECT id, label, summary
+                FROM nodes
+                WHERE project_uuid = ?
+                  AND status = 'ACTIVE'
+                  AND (node_type = 'MODULE' OR type = 'module')
+                ORDER BY label ASC
+                LIMIT ?
+                """,
+                (project_uuid, limit_modules),
+            ).fetchall()
+
+            symbol_rows = conn.execute(
+                """
+                SELECT
+                    n.id,
+                    n.label,
+                    n.node_type,
+                    n.summary,
+                    COUNT(e.source_id) AS in_degree,
+                    COALESCE(SUM(CASE WHEN e.relation_type = 'calls' THEN 1 ELSE 0 END), 0) AS call_in_degree,
+                    substr(n.content, 1, 400) AS content_head
+                FROM nodes n
+                LEFT JOIN edges e ON e.target_id = n.id
+                WHERE n.project_uuid = ?
+                  AND n.status = 'ACTIVE'
+                  AND n.node_type IN ('CLASS', 'FUNCTION', 'METHOD')
+                GROUP BY n.id
+                ORDER BY call_in_degree DESC, in_degree DESC, n.id ASC
+                LIMIT ?
+                """,
+                (project_uuid, limit_symbols),
+            ).fetchall()
+
+        return {
+            "total_modules": total_modules,
+            "modules": [dict(r) for r in module_rows],
+            "top_symbols": [dict(r) for r in symbol_rows],
+        }
+
+    def update_node_summary_by_label(
+        self,
+        project_uuid: str,
+        target: str,
+        summary: str,
+    ) -> Optional[int]:
+        """Updates an active node's summary by exact label or module path.
+
+        Strictly scoped to ``project_uuid``. Returns the updated ``node_id``,
+        or ``None`` silently if no matching active node exists.
+        """
+        normalized = (target or "").strip().replace("\\", "/")
+        if not normalized:
+            return None
+
+        with self._conn_mgr.read() as conn:
+            if "::" in normalized:
+                row = conn.execute(
+                    """
+                    SELECT id
+                    FROM nodes
+                    WHERE status = 'ACTIVE'
+                      AND project_uuid = ?
+                      AND label = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (project_uuid, normalized),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT id
+                    FROM nodes
+                    WHERE status = 'ACTIVE'
+                      AND project_uuid = ?
+                      AND (label = ? OR label = ?)
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (project_uuid, normalized, f"{normalized}::<module>"),
+                ).fetchone()
+
+        if not row:
+            return None
+
+        node_id = int(row["id"])
+        self.update_node(node_id, summary=summary)
+        return node_id
+
 
     def update_node(self, node_id: int, **fields: Any) -> None:
         """Updates allowed fields of a node (includes temporal fields)."""

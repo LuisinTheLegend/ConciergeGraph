@@ -31,6 +31,7 @@ is exposed to the outside world. Everything flows through this facade.
 from __future__ import annotations
 
 import logging
+import re
 import uuid as uuid_lib
 from datetime import datetime
 from typing import Any, Optional
@@ -44,6 +45,92 @@ from storage.vector_store import ChromaVectorStore, EmbeddingManager
 from ingestion.orchestrator import IngestionManager
 
 logger = logging.getLogger("grafo-concierge.middleware")
+
+_DEF_PREFIXES: tuple[str, ...] = (
+    "def ",
+    "async def ",
+    "class ",
+    "function ",
+    "async function ",
+    "export ",
+    "const ",
+    "func ",
+    "fn ",
+    "pub fn ",
+    "pub async fn ",
+    "struct ",
+    "pub struct ",
+    "trait ",
+    "pub trait ",
+    "interface ",
+    "type ",
+)
+
+
+def _truncate_text(text: str, max_len: int = 90) -> str:
+    """Collapses whitespace to a single line and truncates cleanly."""
+    collapsed = re.sub(r"\s+", " ", text).strip()
+    if not collapsed or max_len <= 0:
+        return ""
+    if len(collapsed) <= max_len:
+        return collapsed
+    if max_len <= 3:
+        return collapsed[:max_len]
+    return collapsed[: max_len - 3].rstrip() + "..."
+
+
+def _extract_signature(content_head: Optional[str], max_len: int = 90) -> str:
+    """Deterministically extracts the first relevant definition line ($0)."""
+    if not isinstance(content_head, str) or not content_head.strip():
+        return ""
+
+    lines = [ln.strip() for ln in content_head.splitlines() if ln.strip()]
+    for line in lines:
+        if line.startswith(_DEF_PREFIXES):
+            return _truncate_text(line, max_len)
+
+    comment_or_meta = ("#", "//", "/*", "*", "*/", '"""', "'''", "@")
+    for line in lines:
+        if not line.startswith(comment_or_meta):
+            return _truncate_text(line, max_len)
+
+    return _truncate_text(lines[0], max_len) if lines else ""
+
+
+def _extract_first_doc_line(content_head: Optional[str], max_len: int = 90) -> str:
+    """Deterministically extracts the first clean doc/comment line ($0)."""
+    if not isinstance(content_head, str) or not content_head.strip():
+        return ""
+
+    # 1. Python triple-quoted docstring (including truncated heads without closing quotes)
+    py_doc = re.search(r'(?:"""|\'\'\')(.*?)(?:"""|\'\'\'|\Z)', content_head, flags=re.DOTALL)
+    if py_doc:
+        for raw_line in py_doc.group(1).splitlines():
+            clean = raw_line.strip()
+            if clean:
+                return _truncate_text(clean, max_len)
+
+    # 2. JSDoc / C-style block comment (including truncated heads)
+    block_doc = re.search(r"/\*\*?(.*?)(?:\*/|\Z)", content_head, flags=re.DOTALL)
+    if block_doc:
+        for raw_line in block_doc.group(1).splitlines():
+            clean = re.sub(r"^\*+\s*", "", raw_line.strip()).strip()
+            if clean:
+                return _truncate_text(clean, max_len)
+
+    # 3. Single-line comments (///, //, #) before definition
+    for raw_line in content_head.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(_DEF_PREFIXES):
+            break
+        if stripped.startswith(("///", "//", "#")):
+            clean = re.sub(r"^(?:///|//|#)\s*", "", stripped).strip()
+            if clean:
+                return _truncate_text(clean, max_len)
+
+    return ""
 
 
 class GrafoConcierge:
@@ -214,6 +301,8 @@ class GrafoConcierge:
         except Exception as e:
             logger.warning("Failed to load core memory on wake_up: %s", e)
 
+        ast_skeleton = self._build_ast_skeleton(project_uuid)
+
         result = {
             "project": project,
             "resume": resume,
@@ -222,13 +311,145 @@ class GrafoConcierge:
             "stats": stats,
             "semantic_facts": semantic_facts,
             "core_memory": core_memory,
+            "ast_skeleton": ast_skeleton,
         }
 
         logger.info(
-            "Wake-up: project=%s, commits=%d, ref_wings=%d, semantic_facts=%d, core_memory=%d",
-            project_uuid, len(recent_commits), len(ref_wings), len(semantic_facts), len(core_memory),
+            "Wake-up: project=%s, commits=%d, ref_wings=%d, semantic_facts=%d, core_memory=%d, skeleton_tokens=%d",
+            project_uuid,
+            len(recent_commits),
+            len(ref_wings),
+            len(semantic_facts),
+            len(core_memory),
+            ast_skeleton.get("estimated_tokens", 0),
         )
         return result
+
+    def _build_ast_skeleton(
+        self,
+        project_uuid: str,
+        max_modules: int = 15,
+        max_super_nodes: int = 8,
+        max_chars: int = 1100,
+    ) -> dict:
+        """Builds a deterministic $0 AST architectural skeleton (<300 tokens)."""
+        empty = {
+            "modules_count": 0,
+            "modules": [],
+            "top_symbols": [],
+            "text": "",
+            "estimated_tokens": 0,
+        }
+        fetcher = getattr(self._store, "get_project_ast_skeleton_data", None)
+        if not callable(fetcher):
+            return empty
+
+        try:
+            raw = fetcher(
+                project_uuid,
+                max_modules=max_modules,
+                max_super_nodes=max_super_nodes,
+            )
+        except Exception as e:
+            logger.warning("Failed to build ast_skeleton for %s: %s", project_uuid, e)
+            return empty
+
+        if not isinstance(raw, dict):
+            return empty
+
+        raw_modules = raw.get("modules") or []
+        raw_symbols = raw.get("top_symbols") or []
+        if not isinstance(raw_modules, list) or not isinstance(raw_symbols, list):
+            return empty
+
+        try:
+            total_modules = int(raw.get("total_modules", len(raw_modules)))
+        except (TypeError, ValueError):
+            total_modules = len(raw_modules)
+
+        modules: list[str] = []
+        for mod in raw_modules[:max_modules]:
+            if not isinstance(mod, dict):
+                continue
+            label = str(mod.get("label") or "").strip()
+            if label.endswith("::<module>"):
+                label = label[:-10]
+            if label:
+                modules.append(label)
+
+        top_symbols: list[dict] = []
+        for sym in raw_symbols[:max_super_nodes]:
+            if not isinstance(sym, dict):
+                continue
+            content_head = sym.get("content_head")
+            signature = _extract_signature(content_head, max_len=90)
+            stored_summary = re.sub(r"\s+", " ", str(sym.get("summary") or "")).strip()
+            note = stored_summary if stored_summary else _extract_first_doc_line(content_head, max_len=90)
+            top_symbols.append(
+                {
+                    "node_id": sym.get("id"),
+                    "label": str(sym.get("label") or ""),
+                    "node_type": str(sym.get("node_type") or ""),
+                    "in_degree": int(sym.get("in_degree") or 0),
+                    "call_in_degree": int(sym.get("call_in_degree") or 0),
+                    "signature": signature,
+                    "summary": note,
+                }
+            )
+
+        if total_modules == 0 and not modules and not top_symbols:
+            return empty
+
+        lines: list[str] = []
+        if modules:
+            mod_budget = min(max_chars, 420) if top_symbols else max_chars
+            prefix = f"Modules ({total_modules}): "
+            shown: list[str] = []
+            for idx, mod_path in enumerate(modules):
+                remaining = total_modules - (idx + 1)
+                suffix = f" (+{remaining} more)" if remaining > 0 else ""
+                candidate = prefix + ", ".join(shown + [mod_path]) + suffix
+                if shown and len(candidate) > mod_budget:
+                    break
+                if not shown and len(candidate) > mod_budget:
+                    shown.append(_truncate_text(mod_path, max(12, mod_budget - len(prefix) - len(suffix))))
+                    break
+                shown.append(mod_path)
+            omitted = total_modules - len(shown)
+            suffix = f" (+{omitted} more)" if omitted > 0 else ""
+            mod_line = prefix + ", ".join(shown) + suffix
+            if len(mod_line) <= max_chars:
+                lines.append(mod_line)
+
+        if top_symbols:
+            header = "Key Symbols:"
+            projected = "\n".join(lines + [header]) if lines else header
+            if len(projected) <= max_chars:
+                lines.append(header)
+                for sym in top_symbols:
+                    sym_line = f"- {sym['label']} [{sym['node_type']}, calls={sym['call_in_degree']}]"
+                    if sym["signature"]:
+                        sym_line += f": {sym['signature']}"
+                    if sym["summary"]:
+                        sym_line += f" — {_truncate_text(sym['summary'], 90)}"
+                    current = "\n".join(lines)
+                    candidate = f"{current}\n{sym_line}" if current else sym_line
+                    if len(candidate) > max_chars:
+                        break
+                    lines.append(sym_line)
+
+        skeleton_text = "\n".join(lines)
+        if len(skeleton_text) > max_chars:
+            skeleton_text = skeleton_text[:max_chars].rstrip()
+
+        estimated_tokens = (len(skeleton_text) + 3) // 4 if skeleton_text else 0
+        return {
+            "modules_count": total_modules,
+            "modules": modules,
+            "top_symbols": top_symbols,
+            "text": skeleton_text,
+            "estimated_tokens": estimated_tokens,
+        }
 
     # ===================================================================
     # MINE — Ingestion of files
@@ -328,6 +549,44 @@ class GrafoConcierge:
     # COMMIT — Consolidated changes registration
     # ===================================================================
 
+    def apply_node_summaries(
+        self,
+        project_uuid: str,
+        node_summaries: Optional[dict[str, str]],
+        max_summary_chars: int = 300,
+    ) -> list[int]:
+        """Applies optional 1-line $0 architectural summaries to active project nodes."""
+        if not node_summaries or not isinstance(node_summaries, dict):
+            return []
+
+        updater = getattr(self._store, "update_node_summary_by_label", None)
+        if not callable(updater):
+            return []
+
+        updated_ids: list[int] = []
+        seen: set[int] = set()
+        for target, raw_summary in node_summaries.items():
+            if not isinstance(target, str) or not isinstance(raw_summary, str):
+                continue
+            clean_target = target.strip()
+            clean_summary = re.sub(r"\s+", " ", raw_summary).strip()
+            if not clean_target or not clean_summary:
+                continue
+            if len(clean_summary) > max_summary_chars:
+                clean_summary = clean_summary[:max_summary_chars].rstrip()
+
+            try:
+                node_id = updater(project_uuid, clean_target, clean_summary)
+            except Exception as e:
+                logger.warning("Failed write-back summary for '%s': %s", clean_target, e)
+                continue
+
+            if isinstance(node_id, int) and node_id not in seen:
+                seen.add(node_id)
+                updated_ids.append(node_id)
+
+        return updated_ids
+
     def commit_memory(
         self,
         project_uuid: str,
@@ -335,11 +594,13 @@ class GrafoConcierge:
         technical_changes: str,
         updated_pointers: list[str],
         node_ids: Optional[list[int]] = None,
+        node_summaries: Optional[dict[str, str]] = None,
     ) -> int:
         """Registers a memory commit in the graph.
 
         Each commit saves technical changes and updated pointers.
-        If node_ids are provided, updates the last_commit_at of each node.
+        If node_ids or node_summaries are provided, updates node summaries
+        ($0 write-back) and updates last_commit_at of affected nodes.
 
         Aligned with the MCP Tool concierge_commit.
 
@@ -349,6 +610,7 @@ class GrafoConcierge:
             technical_changes: Description of technical changes.
             updated_pointers: List of updated pointers.
             node_ids: IDs of affected nodes (to update recency).
+            node_summaries: Optional map of file path or node label to 1-line summary.
 
         Returns:
             ID of the created commit.
@@ -360,17 +622,24 @@ class GrafoConcierge:
             updated_pointers=updated_pointers,
         )
 
+        updated_ids = self.apply_node_summaries(project_uuid, node_summaries)
+        merged_node_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for nid in list(node_ids or []) + updated_ids:
+            if nid not in seen_ids:
+                seen_ids.add(nid)
+                merged_node_ids.append(nid)
+
         # Update recency of affected nodes
-        if node_ids:
-            for nid in node_ids:
-                try:
-                    self._store.touch_node_commit(nid)
-                except Exception as e:
-                    logger.warning("Failed to update recency for node %d: %s", nid, e)
+        for nid in merged_node_ids:
+            try:
+                self._store.touch_node_commit(nid)
+            except Exception as e:
+                logger.warning("Failed to update recency for node %d: %s", nid, e)
 
         logger.info(
             "Commit registered: id=%d, project=%s, phase='%s', affected_nodes=%d",
-            commit_id, project_uuid, phase, len(node_ids or []),
+            commit_id, project_uuid, phase, len(merged_node_ids),
         )
         return commit_id
 
