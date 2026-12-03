@@ -239,6 +239,9 @@ class GrafoConcierge:
         project_uuid: str,
         source_path: str,
         auto_tag: bool = True,
+        summarize: bool = False,
+        time_budget_seconds: Optional[float] = None,
+        embed_batch_size: int = 64,
     ) -> dict:
         """Runs the complete ingestion pipeline (concierge mine).
 
@@ -249,12 +252,36 @@ class GrafoConcierge:
             project_uuid: Project UUID.
             source_path: Path to the source directory.
             auto_tag: Enable automatic tag detection.
+            summarize: If True, run LLM L0 summarization during ingestion.
+            time_budget_seconds: Optional time budget for batched embedding/repair.
+            embed_batch_size: Sub-batch size for embedding & vector storage.
 
         Returns:
             Dict compatible with the MCP Tool concierge_mine response.
         """
-        result = self._ingestion.mine(project_uuid, source_path, auto_tag)
+        import inspect
+
+        kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(self._ingestion.mine).parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if has_var_kw or "summarize" in params:
+                kwargs["summarize"] = summarize
+            if has_var_kw or "time_budget_seconds" in params:
+                kwargs["time_budget_seconds"] = time_budget_seconds
+            if has_var_kw or "embed_batch_size" in params:
+                kwargs["embed_batch_size"] = embed_batch_size
+        except (ValueError, TypeError):
+            pass
+
+        result = self._ingestion.mine(project_uuid, source_path, auto_tag, **kwargs)
         return result.to_dict()
+
+    def summarize_project(self, project_uuid: str, limit: int = 50) -> dict:
+        """Generates L0 LLM summaries for active nodes missing summaries."""
+        return self._ingestion.summarize_project(project_uuid, limit=limit)
 
     # ===================================================================
     # SEARCH — Hybrid Search v4

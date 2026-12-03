@@ -294,7 +294,7 @@ def test_s1_orchestrator_skips_summarize_when_llm_disabled(
         )
 
         with caplog.at_level(logging.INFO, logger="grafo-concierge.orchestrator"):
-            res = mgr.mine(project_uuid, str(proj_dir))
+            res = mgr.mine(project_uuid, str(proj_dir), summarize=True)
 
         assert res.nodes_created > 0
         assert res.embeddings_stored > 0

@@ -93,7 +93,7 @@ class TestSummaryPersistence:
             summarizer=summarizer,
         )
 
-        res1 = ingestion.mine(project_uuid, str(repo_dir))
+        res1 = ingestion.mine(project_uuid, str(repo_dir), summarize=True)
         assert isinstance(res1, IngestionResult)
 
         nodes = store.get_nodes_by_project(project_uuid)
@@ -111,7 +111,7 @@ class TestSummaryPersistence:
         assert omitted_node["summary"] is None, "Nó sem sumário deve permanecer com summary NULL"
 
         # 3. 2ª mineração (arquivos inalterados / nós em cache): mantém o sumário existente
-        res2 = ingestion.mine(project_uuid, str(repo_dir))
+        res2 = ingestion.mine(project_uuid, str(repo_dir), summarize=True)
         nodes_after = store.get_nodes_by_project(project_uuid)
         node_map_after = {n["label"]: n for n in nodes_after}
         cached_node = node_map_after.get("example.py::summarized_func")
@@ -167,7 +167,7 @@ class TestSummaryPersistence:
             summarizer=summarizer,
         )
 
-        res = ingestion.mine(project_uuid, str(repo_dir))
+        res = ingestion.mine(project_uuid, str(repo_dir), summarize=True)
         assert isinstance(res, IngestionResult)
         assert summarizer.calls > 0, "StubDumbSummarizer deve ter sido efetivamente exercitado durante a ingestão"
 

@@ -172,7 +172,7 @@ def test_bug2b_summaries_generated_counts_only_genuine_summaries(tmp_path: Path)
             embedding_manager=_StubEmbedder(),
             summarizer=ZoomSummarizer(llm_adapter=dumb_llm, sqlite_store=store),
         )
-        res_dumb = mgr_dumb.mine("uuid-dumb", str(proj_dumb))
+        res_dumb = mgr_dumb.mine("uuid-dumb", str(proj_dumb), summarize=True)
         assert res_dumb.nodes_created > 0
         assert res_dumb.summaries_generated == 0
         chunk_nodes_dumb = [
@@ -193,7 +193,7 @@ def test_bug2b_summaries_generated_counts_only_genuine_summaries(tmp_path: Path)
             embedding_manager=_StubEmbedder(),
             summarizer=ZoomSummarizer(llm_adapter=real_llm, sqlite_store=store),
         )
-        res_real = mgr_real.mine("uuid-real", str(proj_real))
+        res_real = mgr_real.mine("uuid-real", str(proj_real), summarize=True)
         chunk_nodes_real = [
             n for n in store.get_nodes_by_project("uuid-real") if n.get("type") != "directory"
         ]

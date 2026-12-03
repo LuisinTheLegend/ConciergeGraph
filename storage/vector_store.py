@@ -238,6 +238,9 @@ class EmbeddingManager:
         Returns:
             List of vectors (or None for items that failed).
         """
+        if not texts:
+            return []
+
         try:
             self._load_model()
         except EmbeddingError as e:
@@ -248,8 +251,11 @@ class EmbeddingManager:
 
         if self._tier == EmbeddingTier.FLASH:
             try:
-                vectors = self._model.encode(texts)
-                return [v.tolist() for v in vectors]
+                try:
+                    vectors = self._model.encode(texts, show_progress_bar=False)
+                except TypeError:
+                    vectors = self._model.encode(texts)
+                return [v.tolist() if hasattr(v, "tolist") else list(v) for v in vectors]
             except Exception as e:
                 logger.error("Semantic Fallback (batch FLASH): %s", e)
                 return [None] * len(texts)

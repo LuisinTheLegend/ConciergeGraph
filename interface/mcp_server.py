@@ -499,17 +499,20 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_mine",
             description=(
-                "Ingests a project from the filesystem into the Memory Graph. "
-                "Crawls the directory, parses files (AST/Semantic), "
-                "generates recursive summaries (L0/L1/L2), stores embeddings "
-                "and synchronizes SQLite and the active vector store (ChromaDB or Qdrant). "
-                "Returns complete report."
+                "Ingests a project from the filesystem into the Memory Graph using a "
+                "100% local and deterministic pipeline by default (summarize=False). "
+                "Crawls the directory, parses AST/semantic chunks into SQLite + FTS5, "
+                "and persists embeddings in resumable batches to ChromaDB or Qdrant "
+                "within time_budget_seconds (default 90.0s). If status == 'partial', "
+                "call concierge_mine again to resume the remaining embeddings."
             ),
         )
         def concierge_mine(
             path: str,
             project_identifier: str,
             auto_tag: bool = True,
+            time_budget_seconds: Optional[float] = 90.0,
+            summarize: bool = False,
         ) -> dict:
             """Ingests a project in the Memory Graph.
 
@@ -517,11 +520,19 @@ class GrafoConciergeServer:
                 path: Absolute path of the directory to ingest.
                 project_identifier: Readable name of the project or its UUID.
                 auto_tag: If True, extracts tags automatically from files.
+                time_budget_seconds: Time budget in seconds for batched embedding/repair (default 90.0).
+                summarize: If True, runs LLM L0 summarization during ingestion (default False).
 
             Returns:
                 Dictionary with ingestion report (MCP-compatible).
             """
-            return server._handle_mine(path, project_identifier, auto_tag)
+            return server._handle_mine(
+                path,
+                project_identifier,
+                auto_tag,
+                time_budget_seconds=time_budget_seconds,
+                summarize=summarize,
+            )
 
         # --- concierge_search ---
         @self._mcp.tool(
@@ -1251,7 +1262,12 @@ class GrafoConciergeServer:
     # ===================================================================
 
     def _handle_mine(
-        self, path: str, project_identifier: str, auto_tag: bool,
+        self,
+        path: str,
+        project_identifier: str,
+        auto_tag: bool,
+        time_budget_seconds: Optional[float] = 90.0,
+        summarize: bool = False,
     ) -> dict:
         """Handler for concierge_mine — delegates to Facade."""
         t0 = time.perf_counter()
@@ -1275,7 +1291,13 @@ class GrafoConciergeServer:
                 self._janitor.signal_mine_start()
 
             try:
-                result = self._gc.mine(project_uuid, path, auto_tag=auto_tag)
+                result = self._gc.mine(
+                    project_uuid,
+                    path,
+                    auto_tag=auto_tag,
+                    summarize=summarize,
+                    time_budget_seconds=time_budget_seconds,
+                )
             finally:
                 if self._janitor:
                     self._janitor.signal_mine_end()

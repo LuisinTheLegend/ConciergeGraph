@@ -159,7 +159,7 @@ class TestGrafoConciergeServerSignature:
 
 class TestCLIParser:
     CLI_COMMANDS = [
-        "register", "mine", "search", "wakeup",
+        "register", "mine", "summarize", "search", "wakeup",
         "resume", "commit", "load", "status", "projects", "sync-vector",
     ]
 
@@ -168,8 +168,8 @@ class TestCLIParser:
             assert cmd in COMMAND_MAP, f"Missing CLI command: {cmd}"
 
     def test_command_count(self):
-        assert len(COMMAND_MAP) == 10, (
-            f"Expected 10 CLI commands, got {len(COMMAND_MAP)}"
+        assert len(COMMAND_MAP) == 11, (
+            f"Expected 11 CLI commands, got {len(COMMAND_MAP)}"
         )
 
     def test_search_args_parsed(self):

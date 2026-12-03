@@ -74,6 +74,9 @@ class IngestionResult:
     files_deleted: int = 0
     summaries_generated: int = 0
     errors: list[str] = field(default_factory=list)
+    status: str = "completed"
+    embeddings_pending: int = 0
+    resume_hint: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Converts to dict compatible with MCP response."""
@@ -89,6 +92,9 @@ class IngestionResult:
             "files_deleted": self.files_deleted,
             "summaries_generated": self.summaries_generated,
             "errors": self.errors,
+            "status": self.status,
+            "embeddings_pending": self.embeddings_pending,
+            "resume_hint": self.resume_hint,
         }
 
 
@@ -154,6 +160,9 @@ class IngestionManager:
         project_uuid: str,
         source_path: str,
         auto_tag: bool = True,
+        summarize: bool = False,
+        time_budget_seconds: Optional[float] = None,
+        embed_batch_size: int = 64,
     ) -> IngestionResult:
         """Executes the complete ingestion pipeline for a project.
 
@@ -161,6 +170,12 @@ class IngestionManager:
         """
         t0 = time.perf_counter()
         result = IngestionResult()
+        embed_batch_size = max(1, int(embed_batch_size))
+        deadline: Optional[float] = (
+            (t0 + time_budget_seconds)
+            if (time_budget_seconds is not None and time_budget_seconds > 0)
+            else None
+        )
 
         logger.info("=" * 60)
         logger.info("MINE STARTED: project=%s, source=%s", project_uuid, source_path)
@@ -187,13 +202,24 @@ class IngestionManager:
 
         # --- REPAIR: repair any missing vectors before noop short-circuit ---
         if not lightweight_mode:
-            self.repair_missing_vectors(project_uuid, result)
+            self.repair_missing_vectors(
+                project_uuid,
+                result,
+                deadline=deadline,
+                batch_size=embed_batch_size,
+            )
 
         # --- Short-circuit: nothing new and nothing deleted ---
         if not crawl_report.new_files and not crawl_report.deleted_node_ids:
-            logger.info("No change detected — ending pipeline.")
             elapsed = time.perf_counter() - t0
-            logger.info("MINE COMPLETED in %.2fs (noop).", elapsed)
+            if result.status == "partial":
+                logger.info(
+                    "MINE PAUSED (partial resume) in %.2fs: %d repaired, %d pending.",
+                    elapsed, result.embeddings_repaired, result.embeddings_pending,
+                )
+            else:
+                logger.info("No change detected — ending pipeline.")
+                logger.info("MINE COMPLETED in %.2fs (noop).", elapsed)
             return result
 
         # --- STEP 2: PARSE ---
@@ -216,18 +242,23 @@ class IngestionManager:
         # --- STEP 3: SUMMARIZE (L0) ---
         uncached_chunks = [c for c in chunks if not c.cached]
         summaries: list[SummaryResult] = []
-        summarizer_enabled = bool(self._summarizer and getattr(self._summarizer, "is_enabled", True))
-        if self._summarizer and not summarizer_enabled:
-            logger.info("LLM desativado: sumários L0 não gerados")
-        elif uncached_chunks and summarizer_enabled:
-            logger.info("[3/8] SUMMARIZE — Generating %d L0 summaries (skipping %d cached)...",
-                        len(uncached_chunks), cached_count)
-            summaries = self._step_summarize(uncached_chunks, result)
-            result.summaries_generated = len(summaries)
-            logger.info("[3/8] SUMMARIZE completed: %d L0 summaries generated.", len(summaries))
+        if not summarize:
+            logger.info(
+                "[3/8] SUMMARIZE — Skipped (local-first mode; pass summarize=True or run 'concierge summarize' for LLM summaries)."
+            )
         else:
-            logger.info("[3/8] SUMMARIZE — Ignored (summarizer=%s, new=%d).",
-                        "OFF" if not summarizer_enabled else "ON", len(uncached_chunks))
+            summarizer_enabled = bool(self._summarizer and getattr(self._summarizer, "is_enabled", True))
+            if self._summarizer and not summarizer_enabled:
+                logger.info("LLM desativado: sumários L0 não gerados")
+            elif uncached_chunks and summarizer_enabled:
+                logger.info("[3/8] SUMMARIZE — Generating %d L0 summaries (skipping %d cached)...",
+                            len(uncached_chunks), cached_count)
+                summaries = self._step_summarize(uncached_chunks, result)
+                result.summaries_generated = len(summaries)
+                logger.info("[3/8] SUMMARIZE completed: %d L0 summaries generated.", len(summaries))
+            else:
+                logger.info("[3/8] SUMMARIZE — Ignored (summarizer=%s, new=%d).",
+                            "OFF" if not summarizer_enabled else "ON", len(uncached_chunks))
 
         # --- STEP 4: STORE SQLite ---
         if chunks:
@@ -249,35 +280,70 @@ class IngestionManager:
                 except Exception as e:
                     logger.warning("Failed post-ingestion cleanup for %s: %s", f.relative_path, e)
 
-
-        # --- STEP 5: EMBED & STEP 6: STORE Vector ---
-        embed_items: list[dict] = []
+        # --- STEP 5: EMBED & STEP 6: STORE Vector (batched + resumable) ---
         step5_had_failures = False
         if lightweight_mode:
             if chunks:
                 logger.info("[5/8] EMBED — Skipped (GRAFO_LIGHTWEIGHT_MODE=true).")
                 logger.info("[6/8] STORE Vector — Skipped (GRAFO_LIGHTWEIGHT_MODE=true).")
         else:
-            if chunks:
-                logger.info("[5/8] EMBED — Generating embeddings for %d chunks...", len(chunks))
-                embed_items = self._step_embed(chunks, project_uuid, result)
-                if result.embeddings_failed > 0:
-                    step5_had_failures = True
-                logger.info("[5/8] EMBED completed: %d embeddings generated.", len(embed_items))
+            pending_chunks = [c for c in chunks if not c.cached and c.node_id is not None]
+            initial_repair_pending = result.embeddings_pending
+            if pending_chunks:
+                logger.info(
+                    "[5-6/8] EMBED & STORE Vector — Processing %d chunks in batches of %d...",
+                    len(pending_chunks), embed_batch_size,
+                )
+                for batch_start in range(0, len(pending_chunks), embed_batch_size):
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        remaining = initial_repair_pending + (len(pending_chunks) - batch_start)
+                        result.status = "partial"
+                        result.embeddings_pending = remaining
+                        result.resume_hint = (
+                            f"Time budget ({time_budget_seconds}s) reached with {remaining} "
+                            "embeddings pending. Call concierge_mine again to resume."
+                        )
+                        logger.info(
+                            "[5-6/8] EMBED & STORE Vector — Paused by time budget: %d stored, %d pending.",
+                            result.embeddings_stored, remaining,
+                        )
+                        break
 
-            # --- STEP 6: STORE Vector ---
-            if embed_items:
-                logger.info("[6/8] STORE Vector — Batch insert of %d embeddings...", len(embed_items))
-                stored = self._step_store_vector(embed_items, result)
-                result.embeddings_stored = stored
-                logger.info("[6/8] STORE Vector completed: %d embeddings stored.", stored)
+                    batch_chunks = pending_chunks[batch_start:batch_start + embed_batch_size]
+                    failed_before = result.embeddings_failed
+                    embed_items = self._step_embed(batch_chunks, project_uuid, result)
+                    batch_failed = result.embeddings_failed - failed_before
+
+                    if embed_items:
+                        stored = self._step_store_vector(embed_items, result)
+                        result.embeddings_stored += stored
+
+                    if batch_failed > 0:
+                        step5_had_failures = True
+                        remaining_unattempted = len(pending_chunks) - (batch_start + len(batch_chunks))
+                        if remaining_unattempted > 0:
+                            result.embeddings_failed += remaining_unattempted
+                        logger.warning(
+                            "Stopping batched embedding after failure (%d failed in batch, %d skipped).",
+                            batch_failed, remaining_unattempted,
+                        )
+                        break
 
             # --- REPAIR: repair any missing vectors after step 6 in normal flow ---
-            # If Step 5 already experienced embedding failures due to unavailable model,
-            # skip immediate retry in the same cycle to prevent duplicate failure counts.
-            if not step5_had_failures:
-                self.repair_missing_vectors(project_uuid, result)
-            else:
+            # If Step 5 already experienced embedding failures or budget is already exhausted,
+            # skip immediate retry in the same cycle.
+            if (
+                not step5_had_failures
+                and result.status != "partial"
+                and (deadline is None or time.perf_counter() < deadline)
+            ):
+                self.repair_missing_vectors(
+                    project_uuid,
+                    result,
+                    deadline=deadline,
+                    batch_size=embed_batch_size,
+                )
+            elif step5_had_failures:
                 logger.info("Skipping immediate vector repair in this cycle because Step 5 experienced embedding failures.")
 
         # --- STEP 7: GARBAGE COLLECTION ---
@@ -901,6 +967,8 @@ class IngestionManager:
         self,
         project_uuid: str,
         result: Optional[IngestionResult] = None,
+        deadline: Optional[float] = None,
+        batch_size: int = 64,
     ) -> tuple[int, int, int]:
         """Detects and repairs missing vectors for active nodes with content in SQLite.
 
@@ -910,6 +978,8 @@ class IngestionManager:
         Args:
             project_uuid: Target project identifier.
             result: Optional IngestionResult to update with repair metrics and errors.
+            deadline: Optional perf_counter deadline for resumable repair.
+            batch_size: Sub-batch size for embedding & storage.
 
         Returns:
             Tuple of (found_missing, repaired, failed).
@@ -935,12 +1005,20 @@ class IngestionManager:
             return (0, 0, 0)
 
         if not sqlite_ids:
+            if result is not None:
+                result.embeddings_pending = 0
+                result.status = "completed"
+                result.resume_hint = None
             return (0, 0, 0)
 
         stored_ids = self._vector.get_all_stored_node_ids()
         missing_ids = sqlite_ids - stored_ids
         found_missing = len(missing_ids)
         if not missing_ids:
+            if result is not None:
+                result.embeddings_pending = 0
+                result.status = "completed"
+                result.resume_hint = None
             return (0, 0, 0)
 
         logger.info(
@@ -955,10 +1033,27 @@ class IngestionManager:
             missing_nodes = [n for n in nodes if n["id"] in missing_ids]
         repaired = 0
         failed = 0
+        stopped_by_budget = False
 
-        BATCH_SIZE = getattr(self._vector, "BATCH_SIZE", 64)
-        for i in range(0, len(missing_nodes), BATCH_SIZE):
-            batch = missing_nodes[i:i + BATCH_SIZE]
+        effective_batch_size = max(1, int(batch_size))
+        for i in range(0, len(missing_nodes), effective_batch_size):
+            if deadline is not None and time.perf_counter() >= deadline:
+                remaining_count = len(missing_nodes) - i
+                if result is not None:
+                    result.status = "partial"
+                    result.embeddings_pending = remaining_count
+                    result.resume_hint = (
+                        f"Time budget reached during vector repair with {remaining_count} "
+                        "embeddings pending. Call concierge_mine again to resume."
+                    )
+                logger.info(
+                    "repair_missing_vectors: paused by time budget (%d repaired, %d pending).",
+                    repaired, remaining_count,
+                )
+                stopped_by_budget = True
+                break
+
+            batch = missing_nodes[i:i + effective_batch_size]
             texts = [n["content"] for n in batch]
             try:
                 embeddings = self._embedder.embed_batch(texts)
@@ -1008,8 +1103,95 @@ class IngestionManager:
                 err_msg = f"{failed} missing vectors could not be repaired (probable cause: model unavailable)."
                 if err_msg not in result.errors:
                     result.errors.append(err_msg)
+            if not stopped_by_budget:
+                result.embeddings_pending = 0
+                result.status = "completed"
+                result.resume_hint = None
 
         return (found_missing, repaired, failed)
+
+    def summarize_project(self, project_uuid: str, limit: int = 50) -> dict:
+        """Generates L0 LLM summaries on demand for active nodes without summaries."""
+        try:
+            project = self._store.get_project(project_uuid)
+        except Exception as e:
+            raise ValueError(f"Project not found: {project_uuid}") from e
+
+        resolved_uuid = project.get("uuid", project_uuid)
+        nodes = self._store.get_nodes_by_project(resolved_uuid, status="ACTIVE")
+        pending_nodes = [
+            n
+            for n in nodes
+            if n.get("type") not in ("directory", "cluster", "project")
+            and n.get("content") is not None
+            and (n.get("summary") is None or not str(n.get("summary")).strip())
+        ]
+        total_missing = len(pending_nodes)
+
+        if not self._summarizer or not getattr(self._summarizer, "is_enabled", False):
+            return {
+                "project_uuid": resolved_uuid,
+                "llm_enabled": False,
+                "summarized": 0,
+                "remaining": total_missing,
+                "message": "LLM summarizer is disabled (configure GRAFO_LLM_API_KEY/GRAFO_LLM_PROVIDER to enable).",
+            }
+
+        from ingestion.parser import ChunkType
+
+        target_nodes = pending_nodes[: max(0, int(limit))]
+        summarized = 0
+        errors: list[str] = []
+
+        for node in target_nodes:
+            label = node.get("label", "")
+            if "::" in label:
+                source_file, symbol_name = label.split("::", 1)
+            else:
+                source_file, symbol_name = label, ""
+
+            raw_type = str(node.get("type") or "raw").lower()
+            try:
+                chunk_type = ChunkType(raw_type)
+            except ValueError:
+                chunk_type = ChunkType.RAW
+
+            content = node.get("content") or ""
+            armored = self._parser._apply_prompt_armor(content)
+            chunk = ParsedChunk(
+                content=content,
+                armored_content=armored,
+                chunk_type=chunk_type,
+                chunk_index=0,
+                source_file=source_file,
+                file_hash=node.get("file_hash") or "",
+                category=FileCategory.CODE,
+                symbol_name=symbol_name,
+                node_id=node["id"],
+            )
+            try:
+                res = self._summarizer.summarize_l0(chunk)
+                summary_text = getattr(res, "summary", None)
+                if (
+                    isinstance(summary_text, str)
+                    and summary_text.strip()
+                    and not getattr(res, "is_dumb_summary", False)
+                ):
+                    self._store.update_node(node["id"], summary=summary_text)
+                    summarized += 1
+            except Exception as e:
+                err_msg = f"Failed to summarize node_id={node['id']}: {e}"
+                logger.warning(err_msg)
+                errors.append(err_msg)
+
+        remaining = max(0, total_missing - summarized)
+        return {
+            "project_uuid": resolved_uuid,
+            "llm_enabled": True,
+            "summarized": summarized,
+            "remaining": remaining,
+            "errors": errors,
+        }
 
     # ===================================================================
     # ZOOM GEAR (L1/L2)

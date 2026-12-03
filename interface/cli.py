@@ -181,7 +181,20 @@ def cmd_register(args, gc, store):
 def cmd_mine(args, gc, store):
     """Executes directory ingestion."""
     uuid = gc.register_project(folder_name=args.name)
-    result = gc.mine(uuid, args.path, auto_tag=not args.no_tag)
+    result = gc.mine(
+        uuid,
+        args.path,
+        auto_tag=not args.no_tag,
+        summarize=bool(getattr(args, "summarize", False)),
+        time_budget_seconds=getattr(args, "time_budget", None),
+    )
+    _print_json(result)
+
+
+def cmd_summarize(args, gc, store):
+    """Generates explicit L0 LLM summaries for a project's nodes."""
+    project = store.get_project(args.project)
+    result = gc.summarize_project(project["uuid"], limit=args.limit)
     _print_json(result)
 
 
@@ -328,6 +341,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--path", required=True, help="Directory path")
     p_mine.add_argument("--name", required=True, help="Project name")
     p_mine.add_argument("--no-tag", action="store_true", help="Disables auto-tag")
+    p_mine.add_argument("--summarize", action="store_true", default=False, help="Enable LLM L0 summarization during mine")
+    p_mine.add_argument("--time-budget", type=float, default=None, help="Optional time budget in seconds for batched embeddings")
+
+    # --- summarize ---
+    p_summarize = subparsers.add_parser("summarize", help="Generate L0 LLM summaries for nodes missing summaries")
+    p_summarize.add_argument("--project", required=True, help="Project UUID or folder_name")
+    p_summarize.add_argument("--limit", type=int, default=50, help="Maximum number of nodes to summarize (default: 50)")
 
     # --- search ---
     p_search = subparsers.add_parser("search", help="Hybrid Search v4")
@@ -378,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMAND_MAP = {
     "register": cmd_register,
     "mine": cmd_mine,
+    "summarize": cmd_summarize,
     "search": cmd_search,
     "wakeup": cmd_wakeup,
     "resume": cmd_resume,
