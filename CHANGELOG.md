@@ -5,7 +5,31 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.
 
 ## [Unreleased]
 
-- Planejado para `v4.2`: adoção opcional da arquitetura *Escolha B* (`interface/queue_writer.py`).
+- Planejado para `v4.3`: adoção opcional da arquitetura *Escolha B* (`interface/queue_writer.py`).
+
+## [4.2.0] - 2026-12-03
+
+### Release `v4.2.0` — AX Nativa, AST Poliglota Opcional, Mine Retomável, Esqueleto AST `$0` e Benchmark Reproduzível
+
+- **Fatia `4.2-A` — AX Nativa no MCP, Resolução por Nome, Observabilidade e Filtro `node_types` (`main.py`, `interface/mcp_server.py`, `core/hybrid_search.py`, `core/middleware.py`, `storage/logic.py`, `storage/store.py`):**
+  - Adicionado `instructions` nativo no handshake `FastMCP` orientando clientes sobre o fluxo `wakeup -> search -> load -> commit` e o teto `GRAFO_DEFAULT_STATE`.
+  - Adicionada resolução transparente de `project_uuid` por UUID ou `folder_name` (com erro explícito em caso de ambiguidade ou ausência) em `concierge_wakeup`, `concierge_commit`, `concierge_resume` e `concierge_status`.
+  - Exposto filtro `node_types: Optional[list[str]]` em `concierge_search` / `HybridSearchEngine.search` / `GraphLogic.fts_search` para restringir buscas a símbolos de código (ex.: `["CLASS", "FUNCTION", "METHOD"]`).
+  - Enriquecido `concierge_status` com blocos de observabilidade `governance`, `vector_store` e `llm`.
+- **Fatia `4.2-B` — Ingestão 100% Local por Padrão, Batches Retomáveis e CLI `summarize` (`ingestion/orchestrator.py`, `core/middleware.py`, `interface/cli.py`, `interface/mcp_server.py`, `storage/vector_store.py`):**
+  - `concierge_mine` e `IngestionManager.mine` executam sem chamadas externas de LLM por padrão (`summarize=False`), gravando SQLite primeiro e processando embeddings em sub-lotes (`embed_batch_size=64`) com orçamento `time_budget_seconds` (`90.0s` padrão no MCP).
+  - Quando o orçamento expira antes de concluir todos os vetores, retorna `status: "partial"` com `embeddings_pending` e `resume_hint`, retomando automaticamente nas chamadas seguintes.
+  - Adicionado subcomando explícito `concierge summarize --project <uuid_or_name> --limit <N>` na CLI (elevando a CLI para **11 subcomandos**).
+- **Fatia `4.2-C` — Migração Atômica de Schema `3.8.2 -> 3.9.0` (PK Composta em `edges`) e Extra AST Poliglota `[ast]` (`storage/schema.py`, `storage/logic.py`, `storage/store.py`, `ingestion/parser.py`, `ingestion/orchestrator.py`, `pyproject.toml`):**
+  - Migrada a tabela `edges` no SQLite de `3.8.2` para **`3.9.0`** com chave primária composta `(source_id, target_id, relation_type)` de forma atômica via tabela temporária (`edges_new`), preservando grafos pré-existentes sem perda de dados para suportar múltiplas relações (`calls` e `imports`) entre os mesmos nós.
+  - Adicionado extra opcional **`[ast]`** (`pip install "concierge-graph[ast]"`) com suporte `tree-sitter` poliglota para **Python, TypeScript/JavaScript/TSX, Go e Rust**, extraindo arestas `calls` + `imports` e reportando `parse_quality` (`AST`, `STRUCTURED`, `DEGRADED`) com *fallback* determinístico quando `[ast]` não está instalado.
+- **Fatia `4.2-D` — Esqueleto AST `$0` no `wakeup` e *Write-Back* Opcional no `commit` (`storage/store.py`, `core/middleware.py`, `interface/mcp_server.py`):**
+  - `concierge_wakeup` retorna `ast_skeleton` determinístico (`$0`, `< 300 tokens`, `<= 1100 chars`) destacando módulos indexados e símbolos centrais ordenados por `call_in_degree`.
+  - `concierge_commit` aceita `node_summaries` opcional (`dict[str, str]`, 1 linha até 300 chars) para atualizar resumos de nós em SQLite + FTS5 sem chamadas de LLM externas.
+- **Fatia `4.2-E` — Benchmark Reproduzível, Polimento `_handle_commit`, Higiene de Vocabulário e Prep `v4.2.0` (`scripts/benchmark_v4_2.py`, `interface/mcp_server.py`, `pyproject.toml`, `README.md`, `README.pt-BR.md`, `docs-grafo-concierge/README.md`, `.env.example`):**
+  - Corrigida guarda em `_handle_commit` para aplicar `node_summaries` mesmo quando `updated_pointers=[]` (usando as chaves de `node_summaries` como ponteiros efetivos no `commit_log`).
+  - Criado `scripts/benchmark_v4_2.py` (`--mode lightweight|standard`, `--json`) isolado em diretório temporário com `GRAFO_LLM_MODEL=none`.
+  - Atualizada versão do pacote para **`4.2.0`**, removida referência legada da descrição do `pyproject.toml`, atualizada documentação pública e validado empacotamento limpo (`sdist` + `wheel`).
 
 ## [4.1.1] - 2026-11-28
 

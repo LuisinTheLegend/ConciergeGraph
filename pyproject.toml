@@ -7,8 +7,8 @@ build-backend = "setuptools.build_meta"
 # ──────────────────────────────────────────────────────────────
 [project]
 name = "concierge-graph"
-version = "4.1.1"
-description = "Long-Term Memory (LTM) Palace for AI Agents — hybrid search, semantic graphs, and MCP tools for Cursor, Claude Desktop, and autonomous agents."
+version = "4.2.0"
+description = "Local-first MCP memory and polyglot AST code graph server for AI coding agents — hybrid search, $0 architectural skeleton, and least-privilege governance."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

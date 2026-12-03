@@ -60,9 +60,9 @@ def test_cli_help_exits_zero_without_blocking_stdin(tmp_path):
 
 
 def test_cli_version_exits_zero_with_real_package_version(tmp_path):
-    """python main.py --version retorna exit 0 com versao dinamica 4.1.1 (sem v3.8.0 hardcoded)."""
+    """python main.py --version retorna exit 0 com versao dinamica 4.2.0 (sem v3.8.0 hardcoded)."""
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.1.1"
+    assert expected_version == "4.2.0"
     result = subprocess.run(
         [sys.executable, str(REPO_ROOT / "main.py"), "--version"],
         stdin=subprocess.DEVNULL,
@@ -106,7 +106,7 @@ def test_get_package_version_fallbacks(monkeypatch, tmp_path):
         raise importlib.metadata.PackageNotFoundError(_name)
 
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.1.1"
+    assert expected_version == "4.2.0"
     monkeypatch.setattr(importlib.metadata, "version", _raise_not_found)
     assert main._get_package_version() == expected_version
 
@@ -159,11 +159,11 @@ def test_main_transport_cli_overrides_global_and_preserves_zero_arg_wiring(monke
 
 
 def test_concierge_cli_version_and_status_use_dynamic_package_version(capsys):
-    """interface.cli --version e cmd_status usam versao dinamica 4.1.1 (sem v3.8.0)."""
+    """interface.cli --version e cmd_status usam versao dinamica 4.2.0 (sem v3.8.0)."""
     import interface.cli as cli_mod
 
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.1.1"
+    assert expected_version == "4.2.0"
 
     parser = cli_mod.build_parser()
     with pytest.raises(SystemExit) as exc_info:
@@ -184,14 +184,14 @@ def test_concierge_cli_version_and_status_use_dynamic_package_version(capsys):
 
 
 def test_mcp_server_status_uses_dynamic_package_version(tmp_path, monkeypatch):
-    """GrafoConciergeServer._handle_status usa versao dinamica 4.1.1 (sem v3.8.0)."""
+    """GrafoConciergeServer._handle_status usa versao dinamica 4.2.0 (sem v3.8.0)."""
     from core.mcp_governor import MCPToolGovernor
     import interface.mcp_server as mcp_server_mod
     from interface.mcp_server import GrafoConciergeServer
     from storage.store import SqliteStore
 
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.1.1"
+    assert expected_version == "4.2.0"
 
     monkeypatch.setattr(mcp_server_mod, "governor", None)
     monkeypatch.setattr(mcp_server_mod, "db_manager", None)

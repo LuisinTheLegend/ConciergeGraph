@@ -1443,8 +1443,18 @@ class GrafoConciergeServer:
         resolved_uuid = self._resolve_project_identifier(project_uuid)
 
         applied_ids: list[int] = []
-        if technical_changes and updated_pointers and node_summaries and hasattr(self._gc, "apply_node_summaries"):
+        if node_summaries and hasattr(self._gc, "apply_node_summaries"):
             applied_ids = self._gc.apply_node_summaries(resolved_uuid, node_summaries)
+
+        effective_pointers = (
+            list(updated_pointers)
+            if updated_pointers
+            else (
+                list(node_summaries.keys())
+                if isinstance(node_summaries, dict) and node_summaries
+                else []
+            )
+        )
 
         merged_node_ids: Optional[list[int]]
         if applied_ids or node_ids:
@@ -1462,7 +1472,7 @@ class GrafoConciergeServer:
             project_uuid=resolved_uuid,
             phase=phase,
             technical_changes=technical_changes,
-            updated_pointers=updated_pointers,
+            updated_pointers=effective_pointers,
             node_ids=merged_node_ids,
             node_summaries=None,
         )

@@ -436,3 +436,37 @@ def test_t5_writeback_project_isolation(
         assert store.get_node(node_b)["summary"] is None
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# T6: Write-back summaries applied even when updated_pointers=[]
+# ---------------------------------------------------------------------------
+
+def test_t6_writeback_summaries_applied_when_updated_pointers_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, gc, store = _make_isolated_env(tmp_path, monkeypatch)
+    try:
+        project_uuid = gc.register_project("summary-only-repo")
+        mod_id = store.create_node(
+            project_uuid=project_uuid,
+            label="pkg/core.py::<module>",
+            node_type="MODULE",
+            type_="module",
+            content="def run(): pass\n",
+        )
+
+        res = server._handle_commit(
+            project_uuid,
+            "review",
+            "Summary-only write-back",
+            [],
+            None,
+            {"pkg/core.py": "Resumo aplicado sem updated_pointers"},
+        )
+        assert res["success"] is True
+        assert res["summaries_updated"] == 1
+        assert store.get_node(mod_id)["summary"] == "Resumo aplicado sem updated_pointers"
+    finally:
+        store.close()
