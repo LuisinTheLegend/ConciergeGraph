@@ -52,7 +52,22 @@ _DEF_PREFIXES: tuple[str, ...] = (
     "class ",
     "function ",
     "async function ",
+    "export default ",
+    "export async ",
+    "export const ",
+    "export function ",
+    "export class ",
+    "export interface ",
+    "export type ",
     "export ",
+    "private ",
+    "public ",
+    "protected ",
+    "static ",
+    "readonly ",
+    "abstract ",
+    "override ",
+    "async ",
     "const ",
     "func ",
     "fn ",
@@ -79,56 +94,170 @@ def _truncate_text(text: str, max_len: int = 90) -> str:
     return collapsed[: max_len - 3].rstrip() + "..."
 
 
+def _scan_leading_trivia(lines: list[str]) -> tuple[Optional[int], str, Optional[str]]:
+    """Positional scanner skipping only leading blanks, comments, and decorators.
+
+    Returns (first_code_line_index, first_code_line_text, first_leading_doc_line).
+    """
+    in_block_comment = False
+    decorator_paren_depth = 0
+    attr_bracket_depth = 0
+    leading_doc: Optional[str] = None
+
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+
+        if in_block_comment:
+            end_pos = stripped.find("*/")
+            if end_pos != -1:
+                comment_part = stripped[:end_pos]
+                clean = re.sub(r"^\*+\s*", "", comment_part.strip()).strip()
+                if clean and leading_doc is None:
+                    leading_doc = clean
+                in_block_comment = False
+                after = stripped[end_pos + 2 :].strip()
+                if after:
+                    return idx, after, leading_doc
+            else:
+                clean = re.sub(r"^\*+\s*", "", stripped).strip()
+                if clean and leading_doc is None:
+                    leading_doc = clean
+            continue
+
+        if decorator_paren_depth > 0:
+            decorator_paren_depth += stripped.count("(") - stripped.count(")")
+            if decorator_paren_depth < 0:
+                decorator_paren_depth = 0
+            continue
+
+        if attr_bracket_depth > 0:
+            attr_bracket_depth += stripped.count("[") - stripped.count("]")
+            if attr_bracket_depth < 0:
+                attr_bracket_depth = 0
+            continue
+
+        if not stripped:
+            continue
+
+        if stripped.startswith("/*"):
+            after_open = stripped[2:]
+            end_pos = after_open.find("*/")
+            if end_pos != -1:
+                comment_part = after_open[:end_pos]
+                clean = re.sub(r"^\*+\s*", "", comment_part.strip()).strip()
+                if clean and leading_doc is None:
+                    leading_doc = clean
+                after = after_open[end_pos + 2 :].strip()
+                if after:
+                    return idx, after, leading_doc
+            else:
+                in_block_comment = True
+                clean = re.sub(r"^\*+\s*", "", after_open.strip()).strip()
+                if clean and leading_doc is None:
+                    leading_doc = clean
+            continue
+
+        if stripped.startswith(("#[", "#![")):
+            attr_bracket_depth = max(0, stripped.count("[") - stripped.count("]"))
+            continue
+
+        if stripped.startswith("@"):
+            decorator_paren_depth = max(0, stripped.count("(") - stripped.count(")"))
+            continue
+
+        if stripped.startswith(("///", "//", "#")):
+            clean = re.sub(r"^(?:///|//|#)\s*", "", stripped).strip()
+            if clean and leading_doc is None:
+                leading_doc = clean
+            continue
+
+        return idx, stripped, leading_doc
+
+    return None, "", leading_doc
+
+
+def _extract_python_docstring_after_header(lines: list[str], code_idx: int) -> Optional[str]:
+    """Extracts the first non-empty line of a Python docstring strictly after the header ':'."""
+    tail_text = "\n".join(lines[code_idx:])
+    depth = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    in_comment = False
+    header_colon_idx: Optional[int] = None
+
+    for pos, ch in enumerate(tail_text):
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+            continue
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+
+        if ch == "#":
+            in_comment = True
+        elif ch in ("'", '"'):
+            in_quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth > 0:
+                depth -= 1
+        elif ch == ":" and depth == 0:
+            header_colon_idx = pos
+            break
+
+    if header_colon_idx is None:
+        return None
+
+    body_start = tail_text[header_colon_idx + 1 :].lstrip()
+    match = re.match(r'^(?:[rRuU])?("""|\'\'\')(.*?)(?:\1|\Z)', body_start, flags=re.DOTALL)
+    if not match:
+        return None
+
+    for raw_line in match.group(2).splitlines():
+        clean = raw_line.strip()
+        if clean:
+            return clean
+    return None
+
+
 def _extract_signature(content_head: Optional[str], max_len: int = 90) -> str:
-    """Deterministically extracts the first relevant definition line ($0)."""
+    """Deterministically extracts the first real code line as signature ($0)."""
     if not isinstance(content_head, str) or not content_head.strip():
         return ""
 
-    lines = [ln.strip() for ln in content_head.splitlines() if ln.strip()]
-    for line in lines:
-        if line.startswith(_DEF_PREFIXES):
-            return _truncate_text(line, max_len)
+    lines = content_head.splitlines()
+    code_idx, code_line, _ = _scan_leading_trivia(lines)
+    if code_idx is not None and code_line:
+        return _truncate_text(code_line, max_len)
 
-    comment_or_meta = ("#", "//", "/*", "*", "*/", '"""', "'''", "@")
-    for line in lines:
-        if not line.startswith(comment_or_meta):
-            return _truncate_text(line, max_len)
-
-    return _truncate_text(lines[0], max_len) if lines else ""
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped:
+            return _truncate_text(stripped, max_len)
+    return ""
 
 
 def _extract_first_doc_line(content_head: Optional[str], max_len: int = 90) -> str:
-    """Deterministically extracts the first clean doc/comment line ($0)."""
+    """Strictly positional doc/comment extraction ($0): never captures body comments."""
     if not isinstance(content_head, str) or not content_head.strip():
         return ""
 
-    # 1. Python triple-quoted docstring (including truncated heads without closing quotes)
-    py_doc = re.search(r'(?:"""|\'\'\')(.*?)(?:"""|\'\'\'|\Z)', content_head, flags=re.DOTALL)
-    if py_doc:
-        for raw_line in py_doc.group(1).splitlines():
-            clean = raw_line.strip()
-            if clean:
-                return _truncate_text(clean, max_len)
+    lines = content_head.splitlines()
+    code_idx, code_line, leading_doc = _scan_leading_trivia(lines)
+    if leading_doc:
+        return _truncate_text(leading_doc, max_len)
 
-    # 2. JSDoc / C-style block comment (including truncated heads)
-    block_doc = re.search(r"/\*\*?(.*?)(?:\*/|\Z)", content_head, flags=re.DOTALL)
-    if block_doc:
-        for raw_line in block_doc.group(1).splitlines():
-            clean = re.sub(r"^\*+\s*", "", raw_line.strip()).strip()
-            if clean:
-                return _truncate_text(clean, max_len)
-
-    # 3. Single-line comments (///, //, #) before definition
-    for raw_line in content_head.splitlines():
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith(_DEF_PREFIXES):
-            break
-        if stripped.startswith(("///", "//", "#")):
-            clean = re.sub(r"^(?:///|//|#)\s*", "", stripped).strip()
-            if clean:
-                return _truncate_text(clean, max_len)
+    if code_idx is not None and code_line.startswith(("def ", "async def ", "class ")):
+        py_doc = _extract_python_docstring_after_header(lines, code_idx)
+        if py_doc:
+            return _truncate_text(py_doc, max_len)
 
     return ""
 

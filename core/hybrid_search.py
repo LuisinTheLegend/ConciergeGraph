@@ -33,6 +33,7 @@ Usage & Integration:
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from core.config import ConciergeConfig, DEFAULT_CONFIG
@@ -153,7 +154,10 @@ class HybridSearchEngine:
         # --- STEP 2: QUERY EMBEDDING ---
         query_embedding = self._embedder.embed(query)
         if query_embedding is None:
-            logger.error("Semantic Fallback: query embedding failed. Returning FTS-only.")
+            if os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").lower() == "true":
+                logger.debug("Lightweight mode active: query embedding skipped. Returning FTS-only.")
+            else:
+                logger.error("Semantic Fallback: query embedding failed. Returning FTS-only.")
             return self._fts_only_fallback(
                 query,
                 project_uuid,

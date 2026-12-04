@@ -29,20 +29,69 @@ def test_t1_reproducible_benchmark_lightweight_json_isolated(tmp_path: Path) -> 
     repo_dir = tmp_path / "mini_repo"
     (repo_dir / "pkg").mkdir(parents=True, exist_ok=True)
     (repo_dir / "pkg" / "engine.py").write_text(
-        "def compute_score(value: int) -> int:\n"
+        "from typing import Any\n\n"
+        "def normalize_input(raw_value: float, factor: float = 1.0) -> float:\n"
+        '    """Normalize raw input signal before scoring."""\n'
+        "    clamped = max(0.0, float(raw_value))\n"
+        "    scaled = clamped * factor\n"
+        "    return round(scaled, 4)\n\n"
+        "def compute_score(value: int, weight: float = 2.0) -> int:\n"
         '    """Compute scaled score deterministically."""\n'
-        "    return value * 2\n\n"
+        "    normalized = normalize_input(value, factor=weight)\n"
+        "    return int(round(normalized))\n\n"
         "class ScoreRunner:\n"
-        '    """Execute scoring pipeline."""\n'
-        "    def run(self, value: int) -> int:\n"
-        "        return compute_score(value)\n",
+        '    """Execute multi-step scoring pipeline with deterministic checks."""\n\n'
+        "    def __init__(self, threshold: int = 10, scale: float = 2.0) -> None:\n"
+        "        self.threshold = threshold\n"
+        "        self.scale = scale\n\n"
+        "    def validate_payload(self, payload: dict[str, Any]) -> bool:\n"
+        '        """Validate scoring payload fields and numeric bounds."""\n'
+        "        if not isinstance(payload, dict):\n"
+        "            return False\n"
+        '        val = payload.get("value")\n'
+        "        return isinstance(val, (int, float)) and val >= 0\n\n"
+        "    def run(self, value: int) -> dict[str, Any]:\n"
+        '        """Compute score and attach threshold diagnostics."""\n'
+        "        score = compute_score(value, weight=self.scale)\n"
+        "        passed = score >= self.threshold\n"
+        '        return {"score": score, "passed": passed, "threshold": self.threshold}\n\n'
+        "    def run_batch(self, items: list[int]) -> list[dict[str, Any]]:\n"
+        '        """Process a batch of integer inputs through ScoreRunner."""\n'
+        "        results: list[dict[str, Any]] = []\n"
+        "        for item in items:\n"
+        "            if item < 0:\n"
+        '                results.append({"score": 0, "passed": False, "threshold": self.threshold})\n'
+        "                continue\n"
+        "            results.append(self.run(item))\n"
+        "        return results\n",
         encoding="utf-8",
     )
     (repo_dir / "pkg" / "api.py").write_text(
-        "from pkg.engine import compute_score\n\n"
+        "from typing import Any\n"
+        "from pkg.engine import ScoreRunner, compute_score\n\n"
+        "def parse_request_item(raw: dict[str, Any]) -> int:\n"
+        '    """Extract and validate integer scoring item from request."""\n'
+        '    candidate = raw.get("item", 0)\n'
+        "    if not isinstance(candidate, int):\n"
+        '        raise ValueError("item must be an integer")\n'
+        "    return max(0, candidate)\n\n"
         "def handle_request(item: int) -> int:\n"
         '    """Handle incoming scoring request."""\n'
-        "    return compute_score(item)\n",
+        "    return compute_score(item)\n\n"
+        "def handle_detailed_request(raw: dict[str, Any], threshold: int = 10) -> dict[str, Any]:\n"
+        '    """Execute full scoring request using ScoreRunner."""\n'
+        "    item = parse_request_item(raw)\n"
+        "    runner = ScoreRunner(threshold=threshold)\n"
+        '    if not runner.validate_payload({"value": item}):\n'
+        '        return {"ok": False, "score": 0}\n'
+        "    outcome = runner.run(item)\n"
+        '    return {"ok": True, **outcome}\n\n'
+        "def handle_batch_request(items: list[int], threshold: int = 10) -> dict[str, Any]:\n"
+        '    """Run batch scoring request and summarize pass rate."""\n'
+        "    runner = ScoreRunner(threshold=threshold)\n"
+        "    outcomes = runner.run_batch(items)\n"
+        '    passed_count = sum(1 for row in outcomes if row.get("passed"))\n'
+        '    return {"count": len(outcomes), "passed": passed_count, "results": outcomes}\n',
         encoding="utf-8",
     )
 
@@ -74,12 +123,14 @@ def test_t1_reproducible_benchmark_lightweight_json_isolated(tmp_path: Path) -> 
     payload = json.loads(proc.stdout)
 
     assert payload["mode"] == "lightweight"
-    assert payload["files_processed"] >= 1
+    assert payload["files_processed"] == 2
     assert payload["nodes_created"] >= 1
     assert payload["edges_count"] >= 1
     assert isinstance(payload["parse_quality"], dict)
-    assert 0 <= payload["ast_skeleton_tokens"] < 300
-    assert payload["token_reduction_ratio"] >= 0
+    assert payload["parse_quality"]["AST"] > 0
+    assert payload["parse_quality"]["DEGRADED"] == 0
+    assert 0 < payload["ast_skeleton_tokens"] < 300
+    assert payload["token_reduction_ratio"] > 0
     assert payload["cold_mine_seconds"] >= 0
     assert payload["delta_mine_seconds"] >= 0
     assert payload["wakeup_seconds"] >= 0

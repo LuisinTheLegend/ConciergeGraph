@@ -20,7 +20,11 @@ import pytest
 import core.mcp_governor as _gov_mod
 import interface.mcp_server as _mcp_mod
 from core.mcp_governor import MCPToolGovernor
-from core.middleware import GrafoConcierge
+from core.middleware import (
+    GrafoConcierge,
+    _extract_first_doc_line,
+    _extract_signature,
+)
 from ingestion.orchestrator import IngestionManager
 from interface.mcp_server import GrafoConciergeServer
 from storage.base_backend import EmbeddingTier
@@ -45,9 +49,10 @@ class _StubEmbedder:
 class _StubVectorStore:
     """Offline in-memory stub vector store supporting IngestionManager."""
 
+    BATCH_SIZE: int = 100
+
     def __init__(self) -> None:
         self._available = True
-        self.BATCH_SIZE = 64
         self._stored: dict[str, dict[str, Any]] = {}
 
     def health_check(self) -> bool:
@@ -81,7 +86,7 @@ class _StubVectorStore:
                 removed += 1
         return removed
 
-    def verify_sync(self, valid_node_ids: set[int]) -> list[str]:
+    def verify_sync(self, sqlite_node_ids: set[int]) -> list[str]:
         return []
 
     def count(self, project_uuid: Optional[str] = None) -> int:
@@ -191,6 +196,8 @@ def test_t1_ast_skeleton_zero_cost_on_mined_project(
         assert skel["modules_count"] >= 4
         assert len(skel["modules"]) >= 4
         assert any(m.endswith("pkg/core.py") for m in skel["modules"])
+        if importlib.util.find_spec("tree_sitter_typescript") is not None:
+            assert any(m.endswith("web/app.ts") for m in skel["modules"])
 
         top = skel["top_symbols"]
         assert len(top) >= 1
@@ -468,5 +475,165 @@ def test_t6_writeback_summaries_applied_when_updated_pointers_empty(
         assert res["success"] is True
         assert res["summaries_updated"] == 1
         assert store.get_node(mod_id)["summary"] == "Resumo aplicado sem updated_pointers"
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# T7: Positional TS/TSX/Python signatures and no internal comment leakage
+# ---------------------------------------------------------------------------
+
+def test_t7_positional_ts_signatures_and_no_internal_comment_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handle_conn_err_head = (
+        "private handleConnectionError(message: string): void {\n"
+        "  const attempt = this.state.reconnectAttempt + 1;\n"
+        "  try {\n"
+        "    this.updateState(attempt);\n"
+        "  } catch {\n"
+        "    // Listener errors should not crash the client\n"
+        "  }\n"
+        "}\n"
+    )
+    send_req_head = (
+        "public async sendRequest(method: string): Promise<void> {\n"
+        "  const id = ++this.requestIdCounter;\n"
+        "  return Promise.resolve();\n"
+        "}\n"
+    )
+    graph_skeleton_head = (
+        "function GraphSkeleton({ message }: { message: string }) {\n"
+        "  return (\n"
+        "    <div>\n"
+        "      {/* Animated orbital rings */}\n"
+        "      <span>{message}</span>\n"
+        "    </div>\n"
+        "  );\n"
+        "}\n"
+    )
+    jsdoc_method_head = (
+        "/** Handles reconnect backoff. */\n"
+        "private scheduleReconnect(attempt: number): void {\n"
+        "  // internal backoff\n"
+        "  const delay = attempt * 100;\n"
+        "}\n"
+    )
+    py_no_doc_head = (
+        "def run_worker(task_id: str) -> None:\n"
+        "    # internal comment must never leak as summary\n"
+        "    return None\n"
+    )
+    py_multiline_doc_head = (
+        "async def fetch_batch(\n"
+        "    items: list[str],\n"
+        "    limit: int = 10,\n"
+        ") -> list[str]:\n"
+        '    """Real docstring."""\n'
+        "    return items[:limit]\n"
+    )
+
+    sig_conn = _extract_signature(handle_conn_err_head)
+    assert sig_conn.startswith("private handleConnectionError(")
+    assert not sig_conn.startswith("const attempt")
+    assert _extract_first_doc_line(handle_conn_err_head) == ""
+
+    sig_send = _extract_signature(send_req_head)
+    assert sig_send.startswith("public async sendRequest(")
+    assert not sig_send.startswith("const id")
+    assert _extract_first_doc_line(send_req_head) == ""
+
+    sig_skel = _extract_signature(graph_skeleton_head)
+    assert sig_skel.startswith("function GraphSkeleton(")
+    assert _extract_first_doc_line(graph_skeleton_head) == ""
+
+    sig_jsdoc = _extract_signature(jsdoc_method_head)
+    assert sig_jsdoc.startswith("private scheduleReconnect(")
+    assert _extract_first_doc_line(jsdoc_method_head) == "Handles reconnect backoff."
+
+    assert _extract_signature(py_no_doc_head).startswith("def run_worker(")
+    assert _extract_first_doc_line(py_no_doc_head) == ""
+
+    assert _extract_signature(py_multiline_doc_head).startswith("async def fetch_batch(")
+    assert _extract_first_doc_line(py_multiline_doc_head) == "Real docstring."
+
+    # End-to-end verification through GrafoConcierge.wake_up()
+    _, gc, store = _make_isolated_env(tmp_path, monkeypatch, db_name="slice_42d_t7.db")
+    try:
+        project_uuid = gc.register_project("ts-positional-repo", wing="frontend")
+        store.create_node(
+            project_uuid=project_uuid,
+            label="lib/mcp/client.ts::<module>",
+            node_type="MODULE",
+            type_="module",
+            content="export class McpClient {}\n",
+        )
+        store.create_node(
+            project_uuid=project_uuid,
+            label="components/Graph.tsx::<module>",
+            node_type="MODULE",
+            type_="module",
+            content="export function Graph() {}\n",
+        )
+        m1 = store.create_node(
+            project_uuid=project_uuid,
+            label="lib/mcp/client.ts::McpClient.handleConnectionError",
+            node_type="METHOD",
+            type_="method",
+            content=handle_conn_err_head,
+        )
+        m2 = store.create_node(
+            project_uuid=project_uuid,
+            label="lib/mcp/client.ts::McpClient.sendRequest",
+            node_type="METHOD",
+            type_="method",
+            content=send_req_head,
+        )
+        m3 = store.create_node(
+            project_uuid=project_uuid,
+            label="components/Graph.tsx::GraphSkeleton",
+            node_type="FUNCTION",
+            type_="function",
+            content=graph_skeleton_head,
+        )
+        m4 = store.create_node(
+            project_uuid=project_uuid,
+            label="lib/mcp/client.ts::McpClient.scheduleReconnect",
+            node_type="METHOD",
+            type_="method",
+            content=jsdoc_method_head,
+        )
+        caller = store.create_node(
+            project_uuid=project_uuid,
+            label="lib/mcp/client.ts::McpClient.connect",
+            node_type="METHOD",
+            type_="method",
+            content="public connect(): void {}\n",
+        )
+        for target in (m1, m2, m3, m4):
+            store.create_edge(caller, target, relation_type="calls")
+
+        skel = gc.wake_up(project_uuid)["ast_skeleton"]
+        by_label = {s["label"]: s for s in skel["top_symbols"]}
+
+        assert by_label["lib/mcp/client.ts::McpClient.handleConnectionError"]["signature"].startswith(
+            "private handleConnectionError("
+        )
+        assert by_label["lib/mcp/client.ts::McpClient.handleConnectionError"]["summary"] == ""
+        assert by_label["lib/mcp/client.ts::McpClient.sendRequest"]["signature"].startswith(
+            "public async sendRequest("
+        )
+        assert by_label["components/Graph.tsx::GraphSkeleton"]["signature"].startswith(
+            "function GraphSkeleton("
+        )
+        assert by_label["components/Graph.tsx::GraphSkeleton"]["summary"] == ""
+        assert by_label["lib/mcp/client.ts::McpClient.scheduleReconnect"]["signature"].startswith(
+            "private scheduleReconnect("
+        )
+        assert (
+            by_label["lib/mcp/client.ts::McpClient.scheduleReconnect"]["summary"]
+            == "Handles reconnect backoff."
+        )
     finally:
         store.close()

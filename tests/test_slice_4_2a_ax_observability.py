@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,15 +71,18 @@ class _DummyVectorStore:
             }
         )
 
+        project_uuid = project_uuids[0] if project_uuids else ""
+
         class _Res:
-            def __init__(self, nid: int, score: float):
+            def __init__(self, nid: int, score: float, proj_uuid: str):
                 self.node_id = nid
                 self.doc_id = f"node_{nid}"
+                self.project_uuid = proj_uuid
                 self.score = score
-                self.metadata = {}
+                self.metadata = {"node_id": nid, "project_uuid": proj_uuid}
 
         return [
-            _Res(nid, max(0.1, 0.95 - idx * 0.05))
+            _Res(nid, max(0.1, 0.95 - idx * 0.05), project_uuid)
             for idx, nid in enumerate(self._ranked_node_ids[:top_k])
         ]
 
@@ -111,7 +116,15 @@ class _DummyIngestionManager:
     def __init__(self, llm: _DummyLLMAdapter | None = None):
         self._summarizer = _DummySummarizer(llm) if llm is not None else None
 
-    def mine(self, project_uuid, path, auto_tag=True):
+    def mine(
+        self,
+        project_uuid,
+        source_path,
+        auto_tag=True,
+        summarize=False,
+        time_budget_seconds=None,
+        embed_batch_size=64,
+    ):
         raise NotImplementedError
 
 
@@ -167,14 +180,46 @@ def test_conftest_isolates_db_and_chroma_paths(tmp_path: Path):
     assert resolved_chroma.parent == (tmp_path / "grafo_test_data").resolve()
 
 
-def test_conftest_allows_explicit_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_conftest_allows_explicit_env_override(tmp_path: Path):
+    isolated_db = Path(os.environ["GRAFO_DB_PATH"]).resolve()
     custom_db = tmp_path / "custom" / "override.db"
     custom_chroma = tmp_path / "custom" / "override_chroma"
-    monkeypatch.setenv("GRAFO_DB_PATH", str(custom_db))
-    monkeypatch.setenv("GRAFO_CHROMA_PATH", str(custom_chroma))
 
-    assert os.environ["GRAFO_DB_PATH"] == str(custom_db)
-    assert os.environ["GRAFO_CHROMA_PATH"] == str(custom_chroma)
+    # 1. Explicit SqliteStore(db_path=...) persists to custom_db without touching isolated_db
+    store = SqliteStore(db_path=str(custom_db))
+    try:
+        proj_uuid = str(uuid.uuid4())
+        store.create_project(proj_uuid, "explicit-override-proj", primary_wing="backend")
+        fetched = store.get_project(proj_uuid)
+        assert fetched["folder_name"] == "explicit-override-proj"
+        assert custom_db.is_file()
+        assert not isolated_db.exists()
+    finally:
+        store.close()
+
+    # 2. Subprocess bootstrap/main resolves explicit GRAFO_DB_PATH / GRAFO_CHROMA_PATH overrides
+    env = os.environ.copy()
+    env["GRAFO_DB_PATH"] = str(custom_db)
+    env["GRAFO_CHROMA_PATH"] = str(custom_chroma)
+    env["GRAFO_LIGHTWEIGHT_MODE"] = "true"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, main; print(json.dumps({'db': main.DB_PATH, 'chroma': main.CHROMA_PATH}))",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert Path(payload["db"]).resolve() == custom_db.resolve()
+    assert Path(payload["chroma"]).resolve() == custom_chroma.resolve()
 
 
 # ---------------------------------------------------------------------------

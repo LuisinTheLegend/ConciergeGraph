@@ -543,9 +543,24 @@ class FileParser:
             tree = parser.parse(source_bytes)
             root = tree.root_node
 
-            if root.has_error:
-                logger.warning("Syntax error (AST has_error) in %s (RAW fallback)", rel_path)
-                return self._parse_raw(source, rel_path, file_hash, FileCategory.CODE)
+            has_error = bool(root.has_error)
+            error_ratio = 0.0
+            if has_error:
+                error_bytes = 0
+                err_stack = [root]
+                while err_stack:
+                    err_node = err_stack.pop()
+                    if err_node.type == "ERROR" or getattr(err_node, "is_missing", False):
+                        error_bytes += max(0, err_node.end_byte - err_node.start_byte)
+                        continue
+                    for err_child in reversed(err_node.children):
+                        if (
+                            err_child.has_error
+                            or err_child.type == "ERROR"
+                            or getattr(err_child, "is_missing", False)
+                        ):
+                            err_stack.append(err_child)
+                error_ratio = (error_bytes / len(source_bytes)) if source_bytes else 1.0
 
             definitions = []
             stack = [(root, False)]
@@ -577,6 +592,9 @@ class FileParser:
                                 popped["name"] = f"{parent_class}.{popped['name']}"
                             definitions.append(popped)
                 else:
+                    if node.type == "ERROR" or getattr(node, "is_missing", False):
+                        continue
+
                     stack.append((node, True))
 
                     extracted_imports = self._extract_node_imports(node, ext)
@@ -605,6 +623,23 @@ class FileParser:
 
                     for child in reversed(node.children):
                         stack.append((child, False))
+
+            if has_error:
+                if len(definitions) >= 1 and error_ratio <= 0.10:
+                    logger.debug(
+                        "Tree-sitter local syntax error recovered in %s (symbols=%d, error_ratio=%.4f)",
+                        rel_path,
+                        len(definitions),
+                        error_ratio,
+                    )
+                else:
+                    logger.warning(
+                        "Syntax error (AST has_error, symbols=%d, error_ratio=%.4f) in %s (RAW fallback)",
+                        len(definitions),
+                        error_ratio,
+                        rel_path,
+                    )
+                    return self._parse_raw(source, rel_path, file_hash, FileCategory.CODE)
 
             definitions.append(module_defn)
 

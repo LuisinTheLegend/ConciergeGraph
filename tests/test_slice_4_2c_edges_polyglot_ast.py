@@ -611,3 +611,54 @@ def test_t4_ast_extra_isolation_and_non_duplicating_dependency_tree(tmp_path: Pa
         assert len({r["id"] for r in rev_tree}) == len(chain_ids)
     finally:
         store.close()
+
+
+def test_t2b_tsx_local_error_recovery_and_broken_syntax_fallback(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "tsx_recovery_repo"
+    (repo_dir / "web").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "pyapp").mkdir(parents=True, exist_ok=True)
+
+    (repo_dir / "web" / "MemoryBoard.tsx").write_text(
+        'import React from "react";\n'
+        'import { useGraphData } from "./hooks";\n'
+        'import { GraphCanvas } from "./GraphCanvas";\n\n'
+        "export function MemoryBoard() {\n"
+        "  const data = useGraphData();\n"
+        "  return (\n"
+        "    <section>\n"
+        "      <h1>Memória & Vetores</h1>\n"
+        "      <GraphCanvas count={data.nodes} />\n"
+        "    </section>\n"
+        "  );\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "web" / "Broken.tsx").write_text(
+        "export function ((( { @@@\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "pyapp" / "broken.py").write_text(
+        "def ((( :\n",
+        encoding="utf-8",
+    )
+
+    parser = FileParser()
+
+    recovered_chunks = parser.parse(_make_crawl_result(repo_dir, "web/MemoryBoard.tsx"))
+    assert recovered_chunks
+    assert all(c.parse_quality == "AST" for c in recovered_chunks)
+    by_sym = {c.symbol_name: c for c in recovered_chunks}
+    assert "MemoryBoard" in by_sym
+    assert by_sym["MemoryBoard"].chunk_type == ChunkType.FUNCTION
+    assert "useGraphData" in by_sym["MemoryBoard"].calls
+    assert "GraphCanvas" in by_sym["MemoryBoard"].calls
+    assert "./hooks" in by_sym["<module>"].imports
+    assert "./GraphCanvas" in by_sym["<module>"].imports
+
+    broken_tsx = parser.parse(_make_crawl_result(repo_dir, "web/Broken.tsx"))
+    assert broken_tsx
+    assert all(c.parse_quality == "DEGRADED" for c in broken_tsx)
+
+    broken_py = parser.parse(_make_crawl_result(repo_dir, "pyapp/broken.py"))
+    assert broken_py
+    assert all(c.parse_quality == "DEGRADED" for c in broken_py)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -203,7 +204,10 @@ class EmbeddingManager:
         try:
             self._load_model()
         except EmbeddingError as e:
-            logger.error("Model unavailable for embed(): %s", e)
+            if os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").lower() == "true":
+                logger.debug("Lightweight mode active for embed(): %s", e)
+            else:
+                logger.error("Model unavailable for embed(): %s", e)
             return None
 
         try:
@@ -244,7 +248,10 @@ class EmbeddingManager:
         try:
             self._load_model()
         except EmbeddingError as e:
-            logger.error("Model unavailable for embed_batch(): %s", e)
+            if os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").lower() == "true":
+                logger.debug("Lightweight mode active for embed_batch(): %s", e)
+            else:
+                logger.error("Model unavailable for embed_batch(): %s", e)
             return [None] * len(texts)
 
         results: list[Optional[list[float]]] = []
