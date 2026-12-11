@@ -389,19 +389,22 @@ class SqliteStore:
         """
         limit_modules = max(0, int(max_modules))
         limit_symbols = max(0, int(max_super_nodes))
+        symbol_pool_limit = max(60, limit_symbols * 8) if limit_symbols > 0 else 0
 
         with self._conn_mgr.read() as conn:
-            total_row = conn.execute(
+            all_module_rows = conn.execute(
                 """
-                SELECT COUNT(*) AS cnt
+                SELECT label
                 FROM nodes
                 WHERE project_uuid = ?
                   AND status = 'ACTIVE'
                   AND (node_type = 'MODULE' OR type = 'module')
+                ORDER BY label ASC
                 """,
                 (project_uuid,),
-            ).fetchone()
-            total_modules = int(total_row["cnt"]) if total_row else 0
+            ).fetchall()
+            all_module_labels = [str(r["label"]) for r in all_module_rows]
+            total_modules = len(all_module_labels)
 
             module_rows = conn.execute(
                 """
@@ -435,12 +438,13 @@ class SqliteStore:
                 ORDER BY call_in_degree DESC, in_degree DESC, n.id ASC
                 LIMIT ?
                 """,
-                (project_uuid, limit_symbols),
+                (project_uuid, symbol_pool_limit),
             ).fetchall()
 
         return {
             "total_modules": total_modules,
             "modules": [dict(r) for r in module_rows],
+            "all_module_labels": all_module_labels,
             "top_symbols": [dict(r) for r in symbol_rows],
         }
 

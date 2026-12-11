@@ -46,6 +46,57 @@ from ingestion.orchestrator import IngestionManager
 
 logger = logging.getLogger("grafo-concierge.middleware")
 
+_NON_PROD_DIR_SEGMENTS: frozenset[str] = frozenset({
+    "tests",
+    "test",
+    "__tests__",
+    "testdata",
+    "fixtures",
+    "vendor",
+    "third_party",
+    "generated",
+})
+
+
+def _is_non_production_path(path: str) -> bool:
+    """Returns True for test, vendored, minified, or generated paths."""
+    file_part = path.split("::", 1)[0].replace("\\", "/").strip().lower()
+    if not file_part:
+        return False
+    parts = [seg for seg in file_part.split("/") if seg and seg != "."]
+    if not parts:
+        return False
+    dir_parts = parts[:-1]
+    fname = parts[-1]
+
+    if any(seg in _NON_PROD_DIR_SEGMENTS for seg in dir_parts):
+        return True
+    for idx in range(len(dir_parts) - 1):
+        if dir_parts[idx] == "public" and dir_parts[idx + 1] == "libs":
+            return True
+
+    if (
+        fname.endswith("_test.go")
+        or fname.endswith("_test.py")
+        or (fname.startswith("test_") and fname.endswith(".py"))
+        or fname.endswith(".d.ts")
+        or ".test." in fname
+        or ".spec." in fname
+        or ".min." in fname
+        or ".iife." in fname
+        or ".bundle." in fname
+    ):
+        return True
+    return False
+
+
+def _top_directory_of(module_path: str) -> str:
+    """Returns the top-level directory segment of a normalized module path, or '.'."""
+    norm = module_path.replace("\\", "/").strip().lstrip("./")
+    if "/" in norm:
+        return norm.split("/", 1)[0]
+    return "."
+
 _DEF_PREFIXES: tuple[str, ...] = (
     "def ",
     "async def ",
@@ -488,6 +539,7 @@ class GrafoConcierge:
 
         raw_modules = raw.get("modules") or []
         raw_symbols = raw.get("top_symbols") or []
+        raw_all_labels = raw.get("all_module_labels")
         if not isinstance(raw_modules, list) or not isinstance(raw_symbols, list):
             return empty
 
@@ -496,20 +548,77 @@ class GrafoConcierge:
         except (TypeError, ValueError):
             total_modules = len(raw_modules)
 
-        modules: list[str] = []
-        for mod in raw_modules[:max_modules]:
-            if not isinstance(mod, dict):
-                continue
-            label = str(mod.get("label") or "").strip()
-            if label.endswith("::<module>"):
-                label = label[:-10]
-            if label:
-                modules.append(label)
+        def _clean_mod_label(raw_lbl: Any) -> str:
+            lbl = str(raw_lbl or "").strip().replace("\\", "/")
+            if lbl.endswith("::<module>"):
+                lbl = lbl[:-10]
+            return lbl
 
-        top_symbols: list[dict] = []
-        for sym in raw_symbols[:max_super_nodes]:
+        all_module_paths: list[str] = []
+        if isinstance(raw_all_labels, list) and raw_all_labels:
+            for item in raw_all_labels:
+                cleaned = _clean_mod_label(item)
+                if cleaned:
+                    all_module_paths.append(cleaned)
+        else:
+            for mod in raw_modules:
+                if not isinstance(mod, dict):
+                    continue
+                cleaned = _clean_mod_label(mod.get("label"))
+                if cleaned:
+                    all_module_paths.append(cleaned)
+
+        prod_modules = [m for m in all_module_paths if not _is_non_production_path(m)]
+        non_prod_modules = [m for m in all_module_paths if _is_non_production_path(m)]
+
+        dir_source = prod_modules if prod_modules else all_module_paths
+        dir_buckets: dict[str, list[str]] = {}
+        for mod_path in dir_source:
+            top_dir = _top_directory_of(mod_path)
+            dir_buckets.setdefault(top_dir, []).append(mod_path)
+
+        sorted_dirs = sorted(dir_buckets.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        top_directories = [
+            {"dir": d, "modules": len(items)} for d, items in sorted_dirs[:8]
+        ]
+
+        modules: list[str] = []
+        if max_modules > 0:
+            if total_modules <= max_modules:
+                modules = (prod_modules + non_prod_modules)[:max_modules]
+            else:
+                # Round-robin across top directories so the skeleton spans the codebase
+                bucket_lists = [list(items) for _, items in sorted_dirs]
+                bucket_idx = 0
+                while len(modules) < max_modules and any(bucket_lists):
+                    if bucket_lists[bucket_idx]:
+                        modules.append(bucket_lists[bucket_idx].pop(0))
+                    bucket_idx = (bucket_idx + 1) % len(bucket_lists)
+                if len(modules) < max_modules:
+                    for mod_path in non_prod_modules:
+                        if len(modules) >= max_modules:
+                            break
+                        if mod_path not in modules:
+                            modules.append(mod_path)
+
+        prod_raw_symbols: list[dict] = []
+        fallback_raw_symbols: list[dict] = []
+        for sym in raw_symbols:
             if not isinstance(sym, dict):
                 continue
+            sym_label = str(sym.get("label") or "")
+            if _is_non_production_path(sym_label):
+                fallback_raw_symbols.append(sym)
+            else:
+                prod_raw_symbols.append(sym)
+
+        selected_raw_symbols = prod_raw_symbols[:max_super_nodes]
+        if len(selected_raw_symbols) < max_super_nodes:
+            needed = max_super_nodes - len(selected_raw_symbols)
+            selected_raw_symbols.extend(fallback_raw_symbols[:needed])
+
+        top_symbols: list[dict] = []
+        for sym in selected_raw_symbols:
             content_head = sym.get("content_head")
             signature = _extract_signature(content_head, max_len=90)
             stored_summary = re.sub(r"\s+", " ", str(sym.get("summary") or "")).strip()
@@ -533,20 +642,39 @@ class GrafoConcierge:
         if modules:
             mod_budget = min(max_chars, 420) if top_symbols else max_chars
             prefix = f"Modules ({total_modules}): "
-            shown: list[str] = []
-            for idx, mod_path in enumerate(modules):
-                remaining = total_modules - (idx + 1)
-                suffix = f" (+{remaining} more)" if remaining > 0 else ""
-                candidate = prefix + ", ".join(shown + [mod_path]) + suffix
-                if shown and len(candidate) > mod_budget:
-                    break
-                if not shown and len(candidate) > mod_budget:
-                    shown.append(_truncate_text(mod_path, max(12, mod_budget - len(prefix) - len(suffix))))
-                    break
-                shown.append(mod_path)
-            omitted = total_modules - len(shown)
-            suffix = f" (+{omitted} more)" if omitted > 0 else ""
-            mod_line = prefix + ", ".join(shown) + suffix
+            if total_modules > max_modules and len(top_directories) > 1:
+                shown_dirs: list[str] = []
+                for idx, entry in enumerate(top_directories):
+                    d_label = "./" if entry["dir"] == "." else f"{entry['dir']}/"
+                    token = f"{d_label} ({entry['modules']})"
+                    omitted_dirs = len(sorted_dirs) - (idx + 1)
+                    suffix = f" (+{omitted_dirs} more dirs)" if omitted_dirs > 0 else ""
+                    candidate = prefix + ", ".join(shown_dirs + [token]) + suffix
+                    if shown_dirs and len(candidate) > mod_budget:
+                        break
+                    if not shown_dirs and len(candidate) > mod_budget:
+                        shown_dirs.append(_truncate_text(token, max(12, mod_budget - len(prefix) - len(suffix))))
+                        break
+                    shown_dirs.append(token)
+                omitted_dirs = len(sorted_dirs) - len(shown_dirs)
+                suffix = f" (+{omitted_dirs} more dirs)" if omitted_dirs > 0 else ""
+                mod_line = prefix + ", ".join(shown_dirs) + suffix
+            else:
+                shown: list[str] = []
+                for idx, mod_path in enumerate(modules):
+                    remaining = total_modules - (idx + 1)
+                    suffix = f" (+{remaining} more)" if remaining > 0 else ""
+                    candidate = prefix + ", ".join(shown + [mod_path]) + suffix
+                    if shown and len(candidate) > mod_budget:
+                        break
+                    if not shown and len(candidate) > mod_budget:
+                        shown.append(_truncate_text(mod_path, max(12, mod_budget - len(prefix) - len(suffix))))
+                        break
+                    shown.append(mod_path)
+                omitted = total_modules - len(shown)
+                suffix = f" (+{omitted} more)" if omitted > 0 else ""
+                mod_line = prefix + ", ".join(shown) + suffix
+
             if len(mod_line) <= max_chars:
                 lines.append(mod_line)
 
@@ -575,6 +703,7 @@ class GrafoConcierge:
         return {
             "modules_count": total_modules,
             "modules": modules,
+            "top_directories": top_directories,
             "top_symbols": top_symbols,
             "text": skeleton_text,
             "estimated_tokens": estimated_tokens,

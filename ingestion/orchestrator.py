@@ -52,6 +52,109 @@ from ingestion.summarizer import ZoomSummarizer, SummaryResult, ZoomLevel
 logger = logging.getLogger("grafo-concierge.orchestrator")
 
 
+_LANG_FAMILY_MAP: dict[str, str] = {
+    ".py": "python",
+    ".js": "js_ts",
+    ".jsx": "js_ts",
+    ".ts": "js_ts",
+    ".tsx": "js_ts",
+    ".mjs": "js_ts",
+    ".cjs": "js_ts",
+    ".go": "go",
+    ".rs": "rust",
+}
+
+_NON_PROD_DIR_SEGMENTS: frozenset[str] = frozenset({
+    "tests",
+    "test",
+    "__tests__",
+    "testdata",
+    "fixtures",
+    "vendor",
+    "third_party",
+    "generated",
+})
+
+_GENERIC_METHOD_NAMES: frozenset[str] = frozenset({
+    "get", "set", "new", "init", "run", "start", "stop", "close", "open",
+    "read", "write", "next", "string", "error", "len", "add", "delete",
+    "remove", "update", "save", "load", "find", "create", "reset", "clear",
+    "clone", "copy", "check", "parse", "format", "render", "handle", "apply",
+    "call", "exec", "push", "pop", "keys", "values", "items", "tostring",
+    "valueof", "json", "bind", "send", "emit", "log", "info", "warn",
+    "debug", "hash", "equal", "equals", "compare", "validate",
+})
+
+
+def _get_language_family(source_file: str) -> str:
+    """Maps a source file path to its normalized language family."""
+    file_part = source_file.split("::", 1)[0].replace("\\", "/")
+    ext = posixpath.splitext(file_part)[1].lower()
+    if not ext:
+        return ""
+    return _LANG_FAMILY_MAP.get(ext, ext)
+
+
+def _is_test_or_noise_path(path: str) -> bool:
+    """Returns True for test, vendored, minified, or generated paths."""
+    file_part = path.split("::", 1)[0].replace("\\", "/").strip().lower()
+    if not file_part:
+        return False
+    parts = [seg for seg in file_part.split("/") if seg and seg != "."]
+    if not parts:
+        return False
+    dir_parts = parts[:-1]
+    fname = parts[-1]
+
+    if any(seg in _NON_PROD_DIR_SEGMENTS for seg in dir_parts):
+        return True
+    for idx in range(len(dir_parts) - 1):
+        if dir_parts[idx] == "public" and dir_parts[idx + 1] == "libs":
+            return True
+
+    if (
+        fname.endswith("_test.go")
+        or fname.endswith("_test.py")
+        or (fname.startswith("test_") and fname.endswith(".py"))
+        or fname.endswith(".d.ts")
+        or ".test." in fname
+        or ".spec." in fname
+        or ".min." in fname
+        or ".iife." in fname
+        or ".bundle." in fname
+    ):
+        return True
+    return False
+
+
+def _pick_best_global_candidate(
+    candidates: list[tuple[int, str, bool]],
+    caller_node_id: int,
+    caller_dir: str,
+    imported_files: set[str],
+    imported_dirs: set[str],
+    caller_lang: str,
+) -> Optional[int]:
+    """Selects the best same-language symbol candidate with production-first ranking."""
+    viable = [c for c in candidates if c[0] != caller_node_id]
+    if not viable:
+        return None
+
+    def _rank(cand: tuple[int, str, bool]) -> tuple[int, int, int, str, int]:
+        nid, sf, is_noise = cand
+        cand_dir = posixpath.dirname(sf)
+        is_imported = sf in imported_files or (caller_lang == "go" and cand_dir in imported_dirs)
+        return (
+            1 if is_noise else 0,
+            0 if cand_dir == caller_dir else 1,
+            0 if is_imported else 1,
+            sf,
+            nid,
+        )
+
+    return min(viable, key=_rank)[0]
+
+
 # ---------------------------------------------------------------------------
 # IngestionResult — standardized return of concierge mine
 # ---------------------------------------------------------------------------
@@ -931,9 +1034,37 @@ class IngestionManager:
             if i < len(chunk_node_ids):
                 chunk.node_id = chunk_node_ids[i]
 
-        # 2. RESOLVE SYMBOL MAPS FOR EDGE MAPPING (new + cached)
-        project_symbol_map = {}
-        global_symbol_map = {}
+        # 2. RESOLVE SYMBOL MAPS FOR EDGE MAPPING (new + cached, language-isolated)
+        project_symbol_map: dict[tuple[str, str], int] = {}
+        global_symbol_map: dict[tuple[str, str], list[tuple[int, str, bool]]] = {}
+        method_suffix_map: dict[tuple[str, str], list[tuple[int, str, str, bool]]] = {}
+        seen_global_keys: set[tuple[str, str, int]] = set()
+        seen_suffix_keys: set[tuple[str, str, int]] = set()
+
+        def _register_symbol(nid: int, sf: str, sym: str) -> None:
+            project_symbol_map[(sf, sym)] = nid
+            if not sym or sym == "<module>":
+                return
+            norm_sf = sf.replace("\\", "/")
+            lang_family = _get_language_family(norm_sf)
+            if not lang_family:
+                return
+            is_noise = _is_test_or_noise_path(norm_sf)
+            g_dedup = (lang_family, sym, nid)
+            if g_dedup not in seen_global_keys:
+                seen_global_keys.add(g_dedup)
+                global_symbol_map.setdefault((lang_family, sym), []).append(
+                    (nid, norm_sf, is_noise)
+                )
+            if "." in sym:
+                method_name = sym.rsplit(".", 1)[-1]
+                if method_name:
+                    m_dedup = (lang_family, method_name, nid)
+                    if m_dedup not in seen_suffix_keys:
+                        seen_suffix_keys.add(m_dedup)
+                        method_suffix_map.setdefault((lang_family, method_name), []).append(
+                            (nid, norm_sf, sym, is_noise)
+                        )
 
         # Maps pre-existing nodes in the database
         for n in existing_nodes:
@@ -943,29 +1074,20 @@ class IngestionManager:
             sym = ""
             if "::" in label:
                 sf, sym = label.split("::", 1)
-            project_symbol_map[(sf, sym)] = nid
-            if sym:
-                if sym not in global_symbol_map:
-                    global_symbol_map[sym] = []
-                global_symbol_map[sym].append(nid)
+            _register_symbol(nid, sf, sym)
 
         # Maps all chunks (new and cached) of the current batch
         for chunk in chunks:
             nid = chunk.node_id
             if nid is None:
                 continue
-            sf = chunk.source_file
-            sym = chunk.symbol_name
-            project_symbol_map[(sf, sym)] = nid
-            if sym:
-                if sym not in global_symbol_map:
-                    global_symbol_map[sym] = []
-                global_symbol_map[sym].append(nid)
+            _register_symbol(nid, chunk.source_file, chunk.symbol_name)
 
         # 3. PREPARE EDGES FOR BULK CREATION (new + cached)
         edges_to_create = []
         seen_edge_keys: set[tuple[int, int, str]] = set()
         file_module_map: dict[str, int] = {}
+        module_id_to_file: dict[int, str] = {}
 
         # Include pre-existing MODULE nodes so incremental mine() resolves imports
         for n in existing_nodes:
@@ -975,12 +1097,14 @@ class IngestionManager:
                 norm_sf = sf.replace("\\", "/")
                 if norm_sf:
                     file_module_map[norm_sf] = n["id"]
+                    module_id_to_file[n["id"]] = norm_sf
 
         # Maps modules (files) of the current batch
         for chunk in chunks:
             if chunk.chunk_type.value == "module" and chunk.node_id is not None:
                 norm_sf = chunk.source_file.replace("\\", "/")
                 file_module_map[norm_sf] = chunk.node_id
+                module_id_to_file[chunk.node_id] = norm_sf
 
         def _append_edge(src: int, tgt: int, rel_type: str, weight: float = 1.0) -> None:
             key = (src, tgt, rel_type)
@@ -993,12 +1117,14 @@ class IngestionManager:
                     "weight": weight,
                 })
 
+        module_imported_files: dict[str, set[str]] = {}
+
+        # Pass A: structural 'contains' edges + module 'imports' edges
         for chunk in chunks:
             chunk_node_id = chunk.node_id
             if chunk_node_id is None:
                 continue
 
-            # Structural edges: directory -> file, file -> symbol
             norm_sf = chunk.source_file.replace("\\", "/")
             if "/" in norm_sf:
                 parent_dir = norm_sf.rsplit("/", 1)[0]
@@ -1017,17 +1143,33 @@ class IngestionManager:
                 elif dir_id > 0:
                     _append_edge(dir_id, chunk_node_id, "contains", 1.0)
 
-            # Import edges (imports) for MODULE chunks
             if chunk.chunk_type.value == "module":
                 for import_spec in getattr(chunk, "imports", []):
                     target_mod_id = self._resolve_import_target(norm_sf, import_spec, file_module_map)
                     if target_mod_id and target_mod_id != chunk_node_id:
                         _append_edge(chunk_node_id, target_mod_id, "imports", 1.0)
+                        target_sf = module_id_to_file.get(target_mod_id)
+                        if target_sf:
+                            module_imported_files.setdefault(norm_sf, set()).add(target_sf)
 
-            # Call edges (calls)
+        # Pass B: language-isolated 'calls' edges + conservative interface dispatch
+        for chunk in chunks:
+            chunk_node_id = chunk.node_id
+            if chunk_node_id is None:
+                continue
+
             calls = getattr(chunk, "calls", [])
+            if not calls:
+                continue
+
+            norm_sf = chunk.source_file.replace("\\", "/")
+            caller_lang = _get_language_family(norm_sf)
+            caller_dir = posixpath.dirname(norm_sf)
+            imported_files = module_imported_files.get(norm_sf, set())
+            imported_dirs = {posixpath.dirname(f) for f in imported_files}
+
             for call_name in calls:
-                target_node_id = None
+                target_node_id: Optional[int] = None
 
                 # Check 1: Symbol lookup in the same file
                 if (chunk.source_file, call_name) in project_symbol_map:
@@ -1039,7 +1181,7 @@ class IngestionManager:
                     if (chunk.source_file, f"{owner}.{call_name}") in project_symbol_map:
                         target_node_id = project_symbol_map[(chunk.source_file, f"{owner}.{call_name}")]
 
-                # Check 2: Dotted path (ex: Class.method or util.assist)
+                # Check 2: Dotted path (ex: Class.method or util.assist) — language-isolated
                 if not target_node_id and "." in call_name:
                     parts = call_name.split(".")
                     if (chunk.source_file, call_name) in project_symbol_map:
@@ -1048,12 +1190,74 @@ class IngestionManager:
                         last_part = parts[-1]
                         if (chunk.source_file, last_part) in project_symbol_map:
                             target_node_id = project_symbol_map[(chunk.source_file, last_part)]
-                        elif last_part in global_symbol_map:
-                            target_node_id = global_symbol_map[last_part][0]
+                        elif caller_lang:
+                            dotted_cands = global_symbol_map.get((caller_lang, call_name), [])
+                            if dotted_cands:
+                                target_node_id = _pick_best_global_candidate(
+                                    dotted_cands,
+                                    chunk_node_id,
+                                    caller_dir,
+                                    imported_files,
+                                    imported_dirs,
+                                    caller_lang,
+                                )
+                            if not target_node_id:
+                                last_cands = global_symbol_map.get((caller_lang, last_part), [])
+                                if last_cands:
+                                    target_node_id = _pick_best_global_candidate(
+                                        last_cands,
+                                        chunk_node_id,
+                                        caller_dir,
+                                        imported_files,
+                                        imported_dirs,
+                                        caller_lang,
+                                    )
 
-                # Check 3: Global symbol lookup in the project
-                if not target_node_id and call_name in global_symbol_map:
-                    target_node_id = global_symbol_map[call_name][0]
+                # Check 3: Global symbol lookup in the project — language-isolated
+                if not target_node_id and caller_lang:
+                    cands = global_symbol_map.get((caller_lang, call_name), [])
+                    if cands:
+                        target_node_id = _pick_best_global_candidate(
+                            cands,
+                            chunk_node_id,
+                            caller_dir,
+                            imported_files,
+                            imported_dirs,
+                            caller_lang,
+                        )
+
+                # Check 4: Conservative fallback for interface/receiver method dispatch
+                if not target_node_id and caller_lang:
+                    method_name = call_name.split(".")[-1]
+                    if len(method_name) >= 4 and method_name.lower() not in _GENERIC_METHOD_NAMES:
+                        raw_cands = [
+                            c
+                            for c in method_suffix_map.get((caller_lang, method_name), [])
+                            if c[0] != chunk_node_id
+                        ]
+                        if raw_cands:
+                            prod_cands = [c for c in raw_cands if not c[3]]
+                            pool = prod_cands if prod_cands else raw_cands
+                            if len(pool) == 1:
+                                target_node_id = pool[0][0]
+                            elif len(pool) > 1:
+                                same_dir = [
+                                    c for c in pool if posixpath.dirname(c[1]) == caller_dir
+                                ]
+                                if len(same_dir) == 1:
+                                    target_node_id = same_dir[0][0]
+                                else:
+                                    by_import_file = [c for c in pool if c[1] in imported_files]
+                                    if len(by_import_file) == 1:
+                                        target_node_id = by_import_file[0][0]
+                                    elif not by_import_file and caller_lang == "go":
+                                        by_import_dir = [
+                                            c
+                                            for c in pool
+                                            if posixpath.dirname(c[1]) in imported_dirs
+                                        ]
+                                        if len(by_import_dir) == 1:
+                                            target_node_id = by_import_dir[0][0]
 
                 if target_node_id and target_node_id != chunk_node_id:
                     _append_edge(chunk_node_id, target_node_id, "calls", 1.0)
