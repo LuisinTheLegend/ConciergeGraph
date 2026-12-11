@@ -142,15 +142,18 @@ def test_t1_reproducible_benchmark_lightweight_json_isolated(tmp_path: Path) -> 
 
 
 def test_t2_public_vocabulary_hygiene_and_v420_metadata() -> None:
-    """Validates v4.2.0 metadata, changelog, and absence of legacy vocabulary."""
+    """Validates current package metadata, changelog, and absence of legacy vocabulary."""
+    from core.version import get_version
+
     with open(REPO_ROOT / "pyproject.toml", "rb") as f:
         pyproject = tomllib.load(f)
 
     project = pyproject["project"]
-    assert project["version"] == "4.2.0"
+    assert project["version"] == get_version()
     assert "palace" not in project["description"].lower()
 
     changelog_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{project['version']}]" in changelog_text
     assert "## [4.2.0]" in changelog_text
 
     forbidden_pattern = re.compile(

@@ -40,7 +40,7 @@ from core.config import ConciergeConfig, DEFAULT_CONFIG
 from core.project_index import ProjectIndex
 from core.hybrid_search import HybridSearchEngine
 from core.memory_extractor import SemanticExtractor
-from storage.store import SqliteStore
+from storage.store import NodeNotFoundError, SqliteStore
 from storage.vector_store import ChromaVectorStore, EmbeddingManager
 from ingestion.orchestrator import IngestionManager
 
@@ -326,6 +326,9 @@ class GrafoConcierge:
         ingestion_manager: IngestionManager instance.
         config: Centralized parameters (default: DEFAULT_CONFIG).
     """
+
+    _STORAGE_FACT_SCOPES: frozenset[str] = frozenset({"user", "session", "agent", "org"})
+    _VALID_FACT_SCOPES: frozenset[str] = frozenset({"project", "user", "session", "agent", "org"})
 
     def __init__(
         self,
@@ -810,43 +813,89 @@ class GrafoConcierge:
     # COMMIT — Consolidated changes registration
     # ===================================================================
 
+    def apply_node_summaries_detailed(
+        self,
+        project_uuid: str,
+        node_summaries: Optional[dict[Any, str]],
+        max_summary_chars: int = 300,
+    ) -> dict[str, Any]:
+        """Applies optional 1-line $0 architectural summaries to active project nodes.
+
+        Accepts file paths, symbol labels, or numeric node IDs (e.g. ``"1438"``),
+        strictly scoped to ``project_uuid``, and reports ``unmatched_keys``.
+        """
+        if not node_summaries or not isinstance(node_summaries, dict):
+            return {"updated_ids": [], "updated": 0, "unmatched_keys": []}
+
+        updater_by_label = getattr(self._store, "update_node_summary_by_label", None)
+        updater_by_id = getattr(self._store, "update_node_summary_by_id", None)
+        if not callable(updater_by_label) and not callable(updater_by_id):
+            return {
+                "updated_ids": [],
+                "updated": 0,
+                "unmatched_keys": [str(k) for k in node_summaries.keys()],
+            }
+
+        updated_ids: list[int] = []
+        seen: set[int] = set()
+        unmatched_keys: list[str] = []
+
+        for raw_key, raw_summary in node_summaries.items():
+            if isinstance(raw_key, bool) or not isinstance(raw_key, (str, int)):
+                unmatched_keys.append(str(raw_key))
+                continue
+            if not isinstance(raw_summary, str):
+                unmatched_keys.append(str(raw_key))
+                continue
+
+            clean_target = str(raw_key).strip()
+            clean_summary = re.sub(r"\s+", " ", raw_summary).strip()
+            if not clean_target or not clean_summary:
+                unmatched_keys.append(str(raw_key))
+                continue
+            if len(clean_summary) > max_summary_chars:
+                clean_summary = clean_summary[:max_summary_chars].rstrip()
+
+            node_id: Optional[int] = None
+            try:
+                if clean_target.isdigit() and callable(updater_by_id):
+                    node_id = updater_by_id(project_uuid, int(clean_target), clean_summary)
+                if node_id is None and callable(updater_by_label):
+                    node_id = updater_by_label(project_uuid, clean_target, clean_summary)
+            except Exception as e:
+                logger.warning("Failed write-back summary for '%s': %s", clean_target, e)
+                unmatched_keys.append(str(raw_key))
+                continue
+
+            if isinstance(node_id, int) and not isinstance(node_id, bool):
+                if node_id not in seen:
+                    seen.add(node_id)
+                    updated_ids.append(node_id)
+            else:
+                unmatched_keys.append(str(raw_key))
+
+        return {
+            "updated_ids": updated_ids,
+            "updated": len(updated_ids),
+            "unmatched_keys": unmatched_keys,
+        }
+
     def apply_node_summaries(
         self,
         project_uuid: str,
         node_summaries: Optional[dict[str, str]],
         max_summary_chars: int = 300,
-    ) -> list[int]:
+        return_details: bool = False,
+    ) -> list[int] | dict[str, Any]:
         """Applies optional 1-line $0 architectural summaries to active project nodes."""
-        if not node_summaries or not isinstance(node_summaries, dict):
-            return []
-
-        updater = getattr(self._store, "update_node_summary_by_label", None)
-        if not callable(updater):
-            return []
-
-        updated_ids: list[int] = []
-        seen: set[int] = set()
-        for target, raw_summary in node_summaries.items():
-            if not isinstance(target, str) or not isinstance(raw_summary, str):
-                continue
-            clean_target = target.strip()
-            clean_summary = re.sub(r"\s+", " ", raw_summary).strip()
-            if not clean_target or not clean_summary:
-                continue
-            if len(clean_summary) > max_summary_chars:
-                clean_summary = clean_summary[:max_summary_chars].rstrip()
-
-            try:
-                node_id = updater(project_uuid, clean_target, clean_summary)
-            except Exception as e:
-                logger.warning("Failed write-back summary for '%s': %s", clean_target, e)
-                continue
-
-            if isinstance(node_id, int) and node_id not in seen:
-                seen.add(node_id)
-                updated_ids.append(node_id)
-
-        return updated_ids
+        details = self.apply_node_summaries_detailed(
+            project_uuid=project_uuid,
+            node_summaries=node_summaries,
+            max_summary_chars=max_summary_chars,
+        )
+        if return_details:
+            return details
+        return details["updated_ids"]
 
     def commit_memory(
         self,
@@ -947,7 +996,7 @@ class GrafoConcierge:
             node_id: ID of the node to load.
 
         Returns:
-            Dict with all node fields + outgoing edges.
+            Dict with all node fields + enriched outgoing and incoming edges.
         """
         node = self._store.get_node(node_id)
 
@@ -955,16 +1004,56 @@ class GrafoConcierge:
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         self._store.update_node(node_id, last_accessed=now)
 
-        # Load outgoing edges for context
-        edges_out = self._store.get_edges_from(node_id)
+        # Load enriched outgoing and incoming edges for context
+        edges_out = self._store.get_edges_from_enriched(node_id)
+        edges_in = self._store.get_edges_to_enriched(node_id)
 
         result = {
             **node,
             "edges_out": edges_out,
+            "edges_in": edges_in,
         }
 
-        logger.debug("Lazy Load: node=%d, edges=%d", node_id, len(edges_out))
+        logger.debug(
+            "Lazy Load: node=%d, edges_out=%d, edges_in=%d",
+            node_id, len(edges_out), len(edges_in),
+        )
         return result
+
+    def lazy_load_batch(self, node_ids: list[int], max_batch: int = 20) -> dict:
+        """Loads up to ``max_batch`` nodes in a single batch preserving deduplicated order."""
+        if not isinstance(node_ids, list):
+            raise ValueError("node_ids must be a non-empty list of integers (max 20).")
+
+        deduped_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in node_ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                raise ValueError(f"Invalid node_id {raw_id!r} in node_ids; expected integers.")
+            if raw_id not in seen:
+                seen.add(raw_id)
+                deduped_ids.append(raw_id)
+
+        if not deduped_ids:
+            raise ValueError("node_ids must contain at least 1 node ID.")
+        if len(deduped_ids) > max_batch:
+            raise ValueError(
+                f"node_ids accepts at most {max_batch} unique IDs per batch (got {len(deduped_ids)})."
+            )
+
+        loaded_nodes: list[dict] = []
+        not_found: list[int] = []
+        for nid in deduped_ids:
+            try:
+                loaded_nodes.append(self.lazy_load(nid))
+            except NodeNotFoundError:
+                not_found.append(nid)
+
+        return {
+            "nodes": loaded_nodes,
+            "not_found": not_found,
+            "count": len(loaded_nodes),
+        }
 
     # ===================================================================
     # DELETE — Project removal
@@ -1093,6 +1182,37 @@ class GrafoConcierge:
     # STORE FACT — Storing Semantic Facts via SemanticExtractor
     # ===================================================================
 
+    def _normalize_fact_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
+        """Normalizes semantic fact scopes, mapping 'project' -> ('user', folder_name)."""
+        if not isinstance(scope_type, str) or not scope_type.strip():
+            raise ValueError(
+                f"Invalid scope_type '{scope_type}'. "
+                f"Must be one of: {sorted(self._VALID_FACT_SCOPES)}"
+            )
+        if not isinstance(scope_id, str) or not scope_id.strip():
+            raise ValueError("scope_id cannot be empty.")
+
+        clean_type = scope_type.strip().lower()
+        clean_id = scope_id.strip()
+
+        if clean_type == "project":
+            canonical_id = clean_id
+            try:
+                project = self._store.get_project(clean_id)
+                folder_name = project.get("folder_name")
+                if isinstance(folder_name, str) and folder_name.strip():
+                    canonical_id = folder_name.strip()
+            except Exception:
+                pass
+            return "user", canonical_id
+
+        if clean_type not in self._STORAGE_FACT_SCOPES:
+            raise ValueError(
+                f"Invalid scope_type '{scope_type}'. "
+                f"Must be one of: {sorted(self._VALID_FACT_SCOPES)}"
+            )
+        return clean_type, clean_id
+
     def store_fact(
         self,
         scope_type: str,
@@ -1107,8 +1227,8 @@ class GrafoConcierge:
         Aligned with the MCP Tool concierge_store_fact.
 
         Args:
-            scope_type: Scope type ('user', 'session', 'agent', 'org').
-            scope_id: Unique identifier of the scope.
+            scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
+            scope_id: Unique identifier of the scope (or project UUID/folder_name when scope_type='project').
             fact_statement: Text of the fact/preference to store.
 
         Returns:
@@ -1117,10 +1237,12 @@ class GrafoConcierge:
         Raises:
             RuntimeError: If SemanticExtractor is not configured.
         """
+        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
+
         if self._semantic_extractor is None:
             def _do_direct_store(conn) -> list[dict]:
                 from storage.semantic_logic import insert_semantic_fact
-                fact_id = insert_semantic_fact(conn, scope_type, scope_id, fact_statement.strip())
+                fact_id = insert_semantic_fact(conn, eff_scope_type, eff_scope_id, fact_statement.strip())
                 return [{
                     "fact": fact_statement.strip(),
                     "action": "ADD",
@@ -1128,21 +1250,21 @@ class GrafoConcierge:
                     "fact_id": fact_id
                 }]
             results = self._store.write_callback(_do_direct_store)
-            logger.info("store_fact (direct fallback): scope=%s/%s, fact_id=%s", scope_type, scope_id, results[0].get("fact_id"))
+            logger.info("store_fact (direct fallback): scope=%s/%s, fact_id=%s", eff_scope_type, eff_scope_id, results[0].get("fact_id"))
             return results
 
         def _do_store(conn) -> list[dict]:
             return self._semantic_extractor.evaluate_and_store_facts(
                 conn=conn,
-                scope_type=scope_type,
-                scope_id=scope_id,
+                scope_type=eff_scope_type,
+                scope_id=eff_scope_id,
                 new_facts=[fact_statement],
             )
 
         results = self._store.write_callback(_do_store)
         logger.info(
             "store_fact: scope=%s/%s, results=%d",
-            scope_type, scope_id, len(results),
+            eff_scope_type, eff_scope_id, len(results),
         )
 
         # Episodic vector synchronization if vector backend is QdrantVectorStore
@@ -1156,8 +1278,8 @@ class GrafoConcierge:
                         emb = self._embedder.embed(statement)
                         if emb:
                             metadata = {
-                                "scope_type": scope_type,
-                                "scope_id": scope_id,
+                                "scope_type": eff_scope_type,
+                                "scope_id": eff_scope_id,
                                 "timestamp": datetime.utcnow().isoformat() + "Z",
                                 "utility_alpha": 1.0,
                                 "utility_beta": 1.0,
@@ -1192,20 +1314,21 @@ class GrafoConcierge:
         Aligned with the MCP Tool concierge_list_facts.
 
         Args:
-            scope_type: Scope type ('user', 'session', 'agent', 'org').
-            scope_id: Unique identifier of the scope.
+            scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
+            scope_id: Unique identifier of the scope (or project UUID/folder_name when scope_type='project').
 
         Returns:
             List of dicts with active semantic facts data.
         """
         from storage.semantic_logic import get_active_semantic_facts
 
+        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
         with self._store._conn_mgr.read() as conn:
-            facts = get_active_semantic_facts(conn, scope_type, scope_id)
+            facts = get_active_semantic_facts(conn, eff_scope_type, eff_scope_id)
 
         logger.info(
             "list_facts: scope=%s/%s, active_count=%d",
-            scope_type, scope_id, len(facts),
+            eff_scope_type, eff_scope_id, len(facts),
         )
         return facts
 

@@ -55,39 +55,10 @@ logger = logging.getLogger("grafo-concierge.mcp")
 
 
 def _get_version() -> str:
-    """Resolve package version dynamically from metadata or pyproject.toml."""
-    import importlib.metadata
-    import re as _re
-    from pathlib import Path
+    """Resolve package version dynamically via core.version."""
+    from core.version import get_version
 
-    try:
-        return importlib.metadata.version("concierge-graph")
-    except Exception:
-        pass
-
-    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    if pyproject_path.is_file():
-        try:
-            import tomllib
-            with open(pyproject_path, "rb") as f:
-                ver = tomllib.load(f).get("project", {}).get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-        except Exception:
-            try:
-                in_project = False
-                for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("["):
-                        in_project = stripped == "[project]"
-                        continue
-                    if in_project:
-                        m = _re.match(r'^version\s*=\s*["\']([^"\']+)["\']', stripped)
-                        if m:
-                            return m.group(1).strip()
-            except Exception:
-                pass
-    return "unknown"
+    return get_version()
 
 
 # ---------------------------------------------------------------------------
@@ -104,8 +75,8 @@ _MCP_INSTRUCTIONS: str = (
     "Grafo Concierge — Persistent Code & Memory Graph workflow:\n"
     "1. Preflight: before first mining a new project, run concierge_mine(dry_run=True) and add .conciergeignore if noisy (tests, vendored libs, generated files).\n"
     "2. Session start: call concierge_wakeup (accepts project UUID or folder_name) to restore Context Compass, ast_skeleton, commits, semantic facts, and core_memory.\n"
-    "3. Investigation: call concierge_search (use node_types=['CLASS','FUNCTION','METHOD'] to target code) and concierge_load before reading multiple files.\n"
-    "4. Durable memory: save architectural decisions with concierge_store_fact and permanent rules with concierge_set_memory.\n"
+    "3. Investigation: call concierge_search (use node_types=['CLASS','FUNCTION','METHOD'] to target code) and concierge_load(node_id or node_ids=[...], max 20) before reading files.\n"
+    "4. Durable memory: save architectural decisions with concierge_store_fact(scope_type='project', ...) and permanent rules with concierge_set_memory.\n"
     "5. Wrap-up: close milestones with concierge_commit (provide phase, updated_pointers, and optional node_summaries for $0 write-back).\n"
     "6. Governance: starts in PLANNING (read-only); mutations require EXECUTION and destructive tools (delete_project, reset_collection) require MAINTENANCE via GRAFO_DEFAULT_STATE."
 )
@@ -175,8 +146,9 @@ class GrafoConciergeServer:
         janitor: Instance of JanitorService (autonomous maintenance).
     """
 
-    # Valid scope types for semantic facts and core memory operations.
+    # Valid scope types for core memory and semantic facts operations.
     _VALID_SCOPES: frozenset[str] = frozenset({"user", "session", "agent", "org"})
+    _VALID_FACT_SCOPES: frozenset[str] = frozenset({"project", "user", "session", "agent", "org"})
 
     def __init__(
         self,
@@ -603,10 +575,10 @@ class GrafoConciergeServer:
                 technical_changes: Description of the technical changes.
                 updated_pointers: List of updated pointers (e.g., ["core/middleware.py", "tests/test_x.py"]).
                 node_ids: IDs of the affected nodes (updates recency).
-                node_summaries: Optional map of file path or node label to concise 1-line architectural summary (e.g., {"core/middleware.py": "Facade orchestrating wakeup, search, and commits"}) for $0 write-back.
+                node_summaries: Optional map of file path, node label, or numeric node ID (e.g., {"core/middleware.py": "Facade...", "1438": "Auth handler"}) to concise 1-line architectural summary for $0 write-back.
 
             Returns:
-                Dictionary with commit ID, status, and summaries_updated count.
+                Dictionary with commit ID, status, summaries_updated count, and unmatched_keys.
             """
             return server._handle_commit(
                 project_uuid, phase, technical_changes,
@@ -682,20 +654,26 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_load",
             description=(
-                "Loads complete node data on demand (Lazy Load). "
-                "Returns content, tags, edges and node metadata."
+                "Loads complete node data on demand (Lazy Load) for a single node_id or "
+                "a batch of node_ids (max 20). Returns content, tags, metadata, and "
+                "enriched edges_out/edges_in (with target_label/target_node_type and "
+                "source_label/source_node_type)."
             ),
         )
-        def concierge_load(node_id: int) -> dict:
-            """Loads a complete node on demand.
+        def concierge_load(
+            node_id: Optional[int] = None,
+            node_ids: Optional[list[int]] = None,
+        ) -> dict:
+            """Loads one node or a batch of up to 20 nodes on demand.
 
             Args:
-                node_id: ID of the node to load.
+                node_id: Single node ID to load (backward-compatible single mode).
+                node_ids: Optional list of node IDs to load in batch (max 20 unique IDs).
 
             Returns:
-                Dictionary with all fields and edges of the node.
+                Dictionary with node/nodes and enriched edges_out/edges_in.
             """
-            return server._handle_load(node_id)
+            return server._handle_load(node_id=node_id, node_ids=node_ids)
 
         # --- concierge_status ---
         @self._mcp.tool(
@@ -784,8 +762,9 @@ class GrafoConciergeServer:
             name="concierge_store_fact",
             description=(
                 "Writes a semantic fact to the Memory Graph via SemanticExtractor. "
-                "Extractor evaluates fact against existing scope and decides: "
-                "ADD, UPDATE, DELETE or NOOP (bi-temporal)."
+                "Accepted scope_type values: 'project' (recommended for project decisions; "
+                "scope_id accepts UUID or folder_name and surfaces automatically in concierge_wakeup), "
+                "'user', 'session', 'agent', 'org'. Extractor decides ADD, UPDATE, DELETE or NOOP."
             ),
         )
         def concierge_store_fact(
@@ -796,8 +775,8 @@ class GrafoConciergeServer:
             """Writes a semantic fact to the graph.
 
             Args:
-                scope_type: Scope type ('user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope.
+                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
+                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
                 fact_statement: Fact/preference text to write.
 
             Returns:
@@ -810,8 +789,8 @@ class GrafoConciergeServer:
             name="concierge_list_facts",
             description=(
                 "Lists all active semantic facts for a given scope. "
-                "Returns facts stored via concierge_store_fact that are still valid "
-                "(not invalidated). Use to review stored preferences, decisions, and context. "
+                "Accepted scope_type values: 'project' (scope_id accepts project UUID or folder_name), "
+                "'user', 'session', 'agent', 'org'. "
                 "IMPORTANT: Each fact object contains a stable 'id' field (the database primary key). "
                 "Always reference facts by this 'id' (e.g., 'Fact #<id>'). "
                 "Never use list position or sequential counting — IDs may have gaps due to "
@@ -825,8 +804,8 @@ class GrafoConciergeServer:
             """Lists active semantic facts for a scope.
 
             Args:
-                scope_type: Scope type ('user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope.
+                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
+                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
 
             Returns:
                 Dictionary with success, facts list, and count.
@@ -1219,6 +1198,34 @@ class GrafoConciergeServer:
         if not scope_id or not scope_id.strip():
             raise ValueError("scope_id cannot be empty.")
 
+    def _normalize_fact_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
+        """Validates and normalizes fact scope_type ('project', 'user', 'session', 'agent', 'org')."""
+        normalizer = getattr(self._gc, "_normalize_fact_scope", None)
+        if callable(normalizer):
+            normalized = normalizer(scope_type, scope_id)
+            if isinstance(normalized, tuple) and len(normalized) == 2:
+                return normalized
+
+        if not isinstance(scope_type, str) or scope_type.strip().lower() not in self._VALID_FACT_SCOPES:
+            raise ValueError(
+                f"Invalid scope_type '{scope_type}'. "
+                f"Must be one of: {sorted(self._VALID_FACT_SCOPES)}"
+            )
+        if not isinstance(scope_id, str) or not scope_id.strip():
+            raise ValueError("scope_id cannot be empty.")
+        clean_type = scope_type.strip().lower()
+        clean_id = scope_id.strip()
+        if clean_type == "project":
+            canonical = clean_id
+            try:
+                proj = self._gc.store.get_project(clean_id)
+                if isinstance(proj, dict) and proj.get("folder_name"):
+                    canonical = str(proj["folder_name"]).strip()
+            except Exception:
+                pass
+            return "user", canonical
+        return clean_type, clean_id
+
     # ===================================================================
     # HANDLER: concierge_list_projects
     # ===================================================================
@@ -1469,14 +1476,21 @@ class GrafoConciergeServer:
         resolved_uuid = self._resolve_project_identifier(project_uuid)
 
         applied_ids: list[int] = []
-        if node_summaries and hasattr(self._gc, "apply_node_summaries"):
-            applied_ids = self._gc.apply_node_summaries(resolved_uuid, node_summaries)
+        unmatched_keys: list[str] = []
+        if node_summaries:
+            detailed_fn = getattr(self._gc, "apply_node_summaries_detailed", None)
+            if callable(detailed_fn):
+                summary_res = detailed_fn(resolved_uuid, node_summaries)
+                applied_ids = list(summary_res.get("updated_ids", []))
+                unmatched_keys = list(summary_res.get("unmatched_keys", []))
+            elif hasattr(self._gc, "apply_node_summaries"):
+                applied_ids = self._gc.apply_node_summaries(resolved_uuid, node_summaries)
 
         effective_pointers = (
             list(updated_pointers)
             if updated_pointers
             else (
-                list(node_summaries.keys())
+                [str(k) for k in node_summaries.keys()]
                 if isinstance(node_summaries, dict) and node_summaries
                 else []
             )
@@ -1503,8 +1517,8 @@ class GrafoConciergeServer:
             node_summaries=None,
         )
         logger.info(
-            "concierge_commit OK: id=%d, project=%s, phase='%s', summaries_updated=%d",
-            commit_id, resolved_uuid, phase, len(applied_ids),
+            "concierge_commit OK: id=%d, project=%s, phase='%s', summaries_updated=%d, unmatched=%d",
+            commit_id, resolved_uuid, phase, len(applied_ids), len(unmatched_keys),
         )
         return {
             "success": True,
@@ -1512,6 +1526,7 @@ class GrafoConciergeServer:
             "project_uuid": resolved_uuid,
             "phase": phase,
             "summaries_updated": len(applied_ids),
+            "unmatched_keys": unmatched_keys,
         }
 
     # ===================================================================
@@ -1553,11 +1568,57 @@ class GrafoConciergeServer:
     # ===================================================================
 
     @_mcp_handler("concierge_load")
-    def _handle_load(self, node_id: int) -> dict:
-        """Handler for concierge_load — delegates to Facade."""
+    def _handle_load(
+        self,
+        node_id: Optional[int] = None,
+        node_ids: Optional[list[int]] = None,
+    ) -> dict:
+        """Handler for concierge_load — supports single node_id or batch node_ids (max 20)."""
+        if node_ids is not None:
+            if not isinstance(node_ids, list) or not node_ids:
+                return {
+                    "success": False,
+                    "error": "node_ids must be a non-empty list of integers (max 20).",
+                }
+            if len(node_ids) > 20:
+                return {
+                    "success": False,
+                    "error": f"node_ids accepts at most 20 items per batch (got {len(node_ids)}).",
+                }
+            batch = self._gc.lazy_load_batch(node_ids, max_batch=20)
+            items = [
+                {
+                    "node": item,
+                    "edges_out": item.get("edges_out", []),
+                    "edges_in": item.get("edges_in", []),
+                }
+                for item in batch["nodes"]
+            ]
+            logger.info(
+                "concierge_load batch OK: loaded=%d, not_found=%d",
+                batch["count"], len(batch["not_found"]),
+            )
+            return {
+                "success": True,
+                "nodes": items,
+                "not_found": batch["not_found"],
+                "count": batch["count"],
+            }
+
+        if node_id is None:
+            return {
+                "success": False,
+                "error": "Provide either node_id or node_ids (max 20).",
+            }
+
         result = self._gc.lazy_load(node_id)
         logger.info("concierge_load OK: node_id=%d", node_id)
-        return {"success": True, "node": result}
+        return {
+            "success": True,
+            "node": result,
+            "edges_out": result.get("edges_out", []),
+            "edges_in": result.get("edges_in", []),
+        }
 
     # ===================================================================
     # HANDLER: concierge_status
@@ -1808,7 +1869,7 @@ class GrafoConciergeServer:
         self, scope_type: str, scope_id: str, fact_statement: str,
     ) -> dict:
         """Handler for concierge_store_fact — delegates to Facade with fail-fast validation."""
-        self._validate_scope(scope_type, scope_id)
+        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
         if not fact_statement or not fact_statement.strip():
             raise ValueError("fact_statement cannot be empty.")
 
@@ -1818,15 +1879,21 @@ class GrafoConciergeServer:
             fact_statement=fact_statement,
         )
         logger.info(
-            "concierge_store_fact OK: scope=%s/%s, decisions=%d",
-            scope_type, scope_id, len(results),
+            "concierge_store_fact OK: scope=%s/%s (effective=%s/%s), decisions=%d",
+            scope_type, scope_id, eff_scope_type, eff_scope_id, len(results),
         )
-        return {
+        payload: dict[str, Any] = {
             "success": True,
             "scope_type": scope_type,
             "scope_id": scope_id,
             "decisions": results,
         }
+        if results and isinstance(results[0], dict) and results[0].get("fact_id") is not None:
+            payload["fact_id"] = results[0]["fact_id"]
+        if scope_type.strip().lower() == "project":
+            payload["effective_scope_type"] = eff_scope_type
+            payload["effective_scope_id"] = eff_scope_id
+        return payload
 
     # ===================================================================
     # HANDLER: concierge_list_facts
@@ -1837,19 +1904,23 @@ class GrafoConciergeServer:
         self, scope_type: str, scope_id: str,
     ) -> dict:
         """Handler for concierge_list_facts — delegates to Facade."""
-        self._validate_scope(scope_type, scope_id)
+        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
         facts = self._gc.list_facts(scope_type=scope_type, scope_id=scope_id)
         logger.info(
-            "concierge_list_facts OK: scope=%s/%s, count=%d",
-            scope_type, scope_id, len(facts),
+            "concierge_list_facts OK: scope=%s/%s (effective=%s/%s), count=%d",
+            scope_type, scope_id, eff_scope_type, eff_scope_id, len(facts),
         )
-        return {
+        payload: dict[str, Any] = {
             "success": True,
             "scope_type": scope_type,
             "scope_id": scope_id,
             "facts_count": len(facts),
             "facts": facts,
         }
+        if scope_type.strip().lower() == "project":
+            payload["effective_scope_type"] = eff_scope_type
+            payload["effective_scope_id"] = eff_scope_id
+        return payload
 
     # ===================================================================
     # RUN — Server initialization

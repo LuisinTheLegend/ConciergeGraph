@@ -28,12 +28,11 @@ Integration:
 from __future__ import annotations
 
 import argparse
-import importlib.metadata
 import json
 import logging
 import os
-import re as _re
 import sys
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -41,35 +40,10 @@ logger = logging.getLogger("grafo-concierge.cli")
 
 
 def _get_version() -> str:
-    """Resolve package version dynamically from installed metadata or pyproject.toml."""
-    try:
-        return importlib.metadata.version("concierge-graph")
-    except Exception:
-        pass
+    """Resolve package version dynamically via core.version."""
+    from core.version import get_version
 
-    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    if pyproject_path.is_file():
-        try:
-            import tomllib
-            with open(pyproject_path, "rb") as f:
-                ver = tomllib.load(f).get("project", {}).get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-        except Exception:
-            try:
-                in_project = False
-                for line in pyproject_path.read_text(encoding="utf-8").splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("["):
-                        in_project = stripped == "[project]"
-                        continue
-                    if in_project:
-                        m = _re.match(r'^version\s*=\s*["\']([^"\']+)["\']', stripped)
-                        if m:
-                            return m.group(1).strip()
-            except Exception:
-                pass
-    return "unknown"
+    return get_version()
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +137,27 @@ def _print_json(data: dict) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
 
 
+def _resolve_cli_project(gc, project_identifier: str) -> str:
+    """Resolves a CLI --project value (UUID or folder_name) to project UUID."""
+    cleaned = (project_identifier or "").strip()
+    if not cleaned:
+        raise ValueError("Project identifier cannot be empty.")
+
+    try:
+        uuid.UUID(cleaned)
+        return cleaned
+    except ValueError:
+        pass
+
+    try:
+        project = gc.store.get_project(cleaned)
+        return project["uuid"]
+    except Exception as exc:
+        raise ValueError(
+            f"Project '{cleaned}' not found. Run 'grafo-concierge projects' to list available projects."
+        ) from exc
+
+
 # ---------------------------------------------------------------------------
 # CLI Commands
 # ---------------------------------------------------------------------------
@@ -193,16 +188,17 @@ def cmd_mine(args, gc, store):
 
 def cmd_summarize(args, gc, store):
     """Generates explicit L0 LLM summaries for a project's nodes."""
-    project = store.get_project(args.project)
-    result = gc.summarize_project(project["uuid"], limit=args.limit)
+    project_uuid = _resolve_cli_project(gc, args.project)
+    result = gc.summarize_project(project_uuid, limit=args.limit)
     _print_json(result)
 
 
 def cmd_search(args, gc, store):
     """Hybrid Search v4."""
+    project_uuid = _resolve_cli_project(gc, args.project)
     results = gc.hybrid_search(
         query=args.query,
-        project_uuid=args.project,
+        project_uuid=project_uuid,
         top_k=args.top_k,
         node_type=args.node_type,
         include_references=args.refs,
@@ -213,21 +209,24 @@ def cmd_search(args, gc, store):
 
 def cmd_wakeup(args, gc, store):
     """Consciousness reactivation."""
-    result = gc.wake_up(args.project)
+    project_uuid = _resolve_cli_project(gc, args.project)
+    result = gc.wake_up(project_uuid)
     _print_json(result)
 
 
 def cmd_resume(args, gc, store):
     """Context Compass."""
-    resume = gc.get_resume(args.project)
+    project_uuid = _resolve_cli_project(gc, args.project)
+    resume = gc.get_resume(project_uuid)
     print(resume)
 
 
 def cmd_commit(args, gc, store):
     """Commit registration."""
+    project_uuid = _resolve_cli_project(gc, args.project)
     pointers = args.pointers.split(",") if args.pointers else []
     commit_id = gc.commit_memory(
-        project_uuid=args.project,
+        project_uuid=project_uuid,
         phase=args.phase,
         technical_changes=args.changes,
         updated_pointers=pointers,
@@ -244,7 +243,8 @@ def cmd_load(args, gc, store):
 def cmd_status(args, gc, store):
     """System status."""
     if args.project:
-        result = gc.status(args.project)
+        project_uuid = _resolve_cli_project(gc, args.project)
+        result = gc.status(project_uuid)
     else:
         projects = store.list_projects()
         result = {
@@ -287,7 +287,7 @@ def cmd_sync_vector(args, gc, store):
     
     projects_to_sync = []
     if args.project:
-        projects_to_sync.append(args.project)
+        projects_to_sync.append(_resolve_cli_project(gc, args.project))
     else:
         all_projects = store.list_projects()
         projects_to_sync = [p["uuid"] for p in all_projects]
@@ -352,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- search ---
     p_search = subparsers.add_parser("search", help="Hybrid Search v4")
     p_search.add_argument("--query", required=True, help="Search text")
-    p_search.add_argument("--project", required=True, help="Project UUID")
+    p_search.add_argument("--project", required=True, help="Project UUID or folder_name")
     p_search.add_argument("--top-k", type=int, default=10, help="Maximum results")
     p_search.add_argument("--node-type", default=None, help="Node type filter")
     p_search.add_argument("--refs", action="store_true", help="Include Reference Wings")
@@ -360,15 +360,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- wakeup ---
     p_wakeup = subparsers.add_parser("wakeup", help="Consciousness reactivation")
-    p_wakeup.add_argument("--project", required=True, help="Project UUID")
+    p_wakeup.add_argument("--project", required=True, help="Project UUID or folder_name")
 
     # --- resume ---
     p_resume = subparsers.add_parser("resume", help="Context Compass")
-    p_resume.add_argument("--project", required=True, help="Project UUID")
+    p_resume.add_argument("--project", required=True, help="Project UUID or folder_name")
 
     # --- commit ---
     p_commit = subparsers.add_parser("commit", help="Registers a memory commit")
-    p_commit.add_argument("--project", required=True, help="Project UUID")
+    p_commit.add_argument("--project", required=True, help="Project UUID or folder_name")
     p_commit.add_argument("--phase", required=True, help="Current phase")
     p_commit.add_argument("--changes", required=True, help="Technical changes")
     p_commit.add_argument("--pointers", required=True, help="Pointers (comma-separated)")
@@ -379,14 +379,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- status ---
     p_status = subparsers.add_parser("status", help="System status")
-    p_status.add_argument("--project", default=None, help="Project UUID (optional)")
+    p_status.add_argument("--project", default=None, help="Project UUID or folder_name (optional)")
 
     # --- projects ---
     subparsers.add_parser("projects", help="Lists all projects")
 
     # --- sync-vector ---
     p_sync_vector = subparsers.add_parser("sync-vector", help="Synchronizes and reconciles missing embeddings in the active vector store manually")
-    p_sync_vector.add_argument("--project", default=None, help="UUID of a specific project to synchronize (optional)")
+    p_sync_vector.add_argument("--project", default=None, help="UUID or folder_name of a specific project to synchronize (optional)")
 
     return parser
 

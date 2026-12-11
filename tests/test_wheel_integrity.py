@@ -60,6 +60,7 @@ EXPECTED_LIVE_MODULES = [
     "core/middleware.py",
     "core/project_index.py",
     "core/vector_backend.py",
+    "core/version.py",
     "ingestion/__init__.py",
     "ingestion/crawler.py",
     "ingestion/orchestrator.py",
@@ -117,9 +118,11 @@ def test_wheel_contains_all_live_modules_and_entrypoints(tmp_path, monkeypatch):
     wheel_path = dist_dir / wheel_name
     assert wheel_path.is_file(), f"Wheel não foi gerado em {wheel_path}"
 
+    from core.version import get_version
+
     with open(REPO_ROOT / "pyproject.toml", "rb") as f:
         expected_version = tomllib.load(f)["project"]["version"]
-    assert expected_version == "4.2.0"
+    assert expected_version == get_version()
     assert expected_version in wheel_name
 
     with zipfile.ZipFile(wheel_path) as zf:

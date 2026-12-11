@@ -498,6 +498,36 @@ class SqliteStore:
         self.update_node(node_id, summary=summary)
         return node_id
 
+    def update_node_summary_by_id(
+        self,
+        project_uuid: str,
+        node_id: int,
+        summary: str,
+    ) -> Optional[int]:
+        """Updates an active node's summary by numeric node ID, strictly scoped to project_uuid.
+
+        Returns the updated ``node_id``, or ``None`` if no matching active node exists.
+        """
+        if not isinstance(node_id, int) or isinstance(node_id, bool) or node_id <= 0:
+            return None
+
+        def _do(conn: sqlite3.Connection, sm: str, nid: int, pu: str) -> int:
+            cur = conn.execute(
+                """
+                UPDATE nodes
+                SET summary = ?
+                WHERE id = ?
+                  AND project_uuid = ?
+                  AND status = 'ACTIVE'
+                  AND valid_to_commit IS NULL
+                """,
+                (sm, nid, pu),
+            )
+            return cur.rowcount
+
+        updated_rows = self._conn_mgr.write(_do, summary, node_id, project_uuid)
+        return node_id if updated_rows > 0 else None
+
 
     def update_node(self, node_id: int, **fields: Any) -> None:
         """Updates allowed fields of a node (includes temporal fields)."""
@@ -676,6 +706,30 @@ class SqliteStore:
         """Edges arriving at a node (sources → target)."""
         with self._conn_mgr.read() as conn:
             rows = conn.execute("SELECT * FROM edges WHERE target_id = ?", (node_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_edges_from_enriched(self, node_id: int) -> list[dict]:
+        """Outgoing edges from a node enriched with target label and node_type."""
+        sql = """
+            SELECT e.*, n.label AS target_label, n.node_type AS target_node_type
+            FROM edges e
+            LEFT JOIN nodes n ON n.id = e.target_id
+            WHERE e.source_id = ?
+        """
+        with self._conn_mgr.read() as conn:
+            rows = conn.execute(sql, (node_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_edges_to_enriched(self, node_id: int) -> list[dict]:
+        """Incoming edges to a node enriched with source label and node_type."""
+        sql = """
+            SELECT e.*, n.label AS source_label, n.node_type AS source_node_type
+            FROM edges e
+            LEFT JOIN nodes n ON n.id = e.source_id
+            WHERE e.target_id = ?
+        """
+        with self._conn_mgr.read() as conn:
+            rows = conn.execute(sql, (node_id,)).fetchall()
         return [dict(r) for r in rows]
 
     def get_in_degree(self, node_id: int) -> int:

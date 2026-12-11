@@ -60,9 +60,11 @@ def test_cli_help_exits_zero_without_blocking_stdin(tmp_path):
 
 
 def test_cli_version_exits_zero_with_real_package_version(tmp_path):
-    """python main.py --version retorna exit 0 com versao dinamica 4.2.0 (sem v3.8.0 hardcoded)."""
+    """python main.py --version retorna exit 0 com versao dinamica (sem v3.8.0 hardcoded)."""
+    from core.version import get_version
+
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.2.0"
+    assert expected_version == get_version()
     result = subprocess.run(
         [sys.executable, str(REPO_ROOT / "main.py"), "--version"],
         stdin=subprocess.DEVNULL,
@@ -98,21 +100,22 @@ def test_parse_args_supports_transport_defaults_and_rejects_invalid():
 
 
 def test_get_package_version_fallbacks(monkeypatch, tmp_path):
-    """_get_package_version faz fallback de importlib.metadata -> pyproject.toml -> 'unknown'."""
+    """_get_package_version prioriza pyproject.toml -> importlib.metadata -> '0.0.0-dev'."""
     import main
+    from core.version import FALLBACK_VERSION, get_version
 
-    # 1. Pacote ausente nos metadados -> le pyproject.toml
+    # 1. Metadado desatualizado/ausente -> pyproject.toml local prevalece
     def _raise_not_found(_name: str) -> str:
         raise importlib.metadata.PackageNotFoundError(_name)
 
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.2.0"
+    assert expected_version == get_version()
     monkeypatch.setattr(importlib.metadata, "version", _raise_not_found)
     assert main._get_package_version() == expected_version
 
-    # 2. pyproject.toml ausente -> fallback 'unknown'
+    # 2. pyproject.toml ausente + metadata ausente -> fallback '0.0.0-dev'
     monkeypatch.setattr(main, "PROJECT_ROOT", tmp_path)
-    assert main._get_package_version() == "unknown"
+    assert main._get_package_version() == FALLBACK_VERSION
 
 
 def test_main_transport_cli_overrides_global_and_preserves_zero_arg_wiring(monkeypatch):
@@ -159,11 +162,12 @@ def test_main_transport_cli_overrides_global_and_preserves_zero_arg_wiring(monke
 
 
 def test_concierge_cli_version_and_status_use_dynamic_package_version(capsys):
-    """interface.cli --version e cmd_status usam versao dinamica 4.2.0 (sem v3.8.0)."""
+    """interface.cli --version e cmd_status usam versao dinamica (sem v3.8.0)."""
     import interface.cli as cli_mod
+    from core.version import get_version
 
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.2.0"
+    assert expected_version == get_version()
 
     parser = cli_mod.build_parser()
     with pytest.raises(SystemExit) as exc_info:
@@ -184,14 +188,15 @@ def test_concierge_cli_version_and_status_use_dynamic_package_version(capsys):
 
 
 def test_mcp_server_status_uses_dynamic_package_version(tmp_path, monkeypatch):
-    """GrafoConciergeServer._handle_status usa versao dinamica 4.2.0 (sem v3.8.0)."""
+    """GrafoConciergeServer._handle_status usa versao dinamica (sem v3.8.0)."""
     from core.mcp_governor import MCPToolGovernor
+    from core.version import get_version
     import interface.mcp_server as mcp_server_mod
     from interface.mcp_server import GrafoConciergeServer
     from storage.store import SqliteStore
 
     expected_version = _read_pyproject_version()
-    assert expected_version == "4.2.0"
+    assert expected_version == get_version()
 
     monkeypatch.setattr(mcp_server_mod, "governor", None)
     monkeypatch.setattr(mcp_server_mod, "db_manager", None)

@@ -34,7 +34,6 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import argparse
-import importlib.metadata
 import logging
 import os
 import signal
@@ -337,37 +336,10 @@ def bootstrap():
 # ---------------------------------------------------------------------------
 
 def _get_package_version() -> str:
-    """Resolve package version dynamically from installed metadata or pyproject.toml."""
-    try:
-        return importlib.metadata.version("concierge-graph")
-    except Exception:
-        pass
+    """Resolve package version dynamically via core.version."""
+    from core.version import get_version
 
-    pyproject_path = PROJECT_ROOT / "pyproject.toml"
-    if pyproject_path.is_file():
-        try:
-            import tomllib  # Python 3.11+
-            with open(pyproject_path, "rb") as f:
-                data = tomllib.load(f)
-            ver = data.get("project", {}).get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-        except Exception:
-            try:
-                content = pyproject_path.read_text(encoding="utf-8")
-                in_project = False
-                for line in content.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("["):
-                        in_project = stripped == "[project]"
-                        continue
-                    if in_project:
-                        match = _re.match(r'^version\s*=\s*["\']([^"\']+)["\']', stripped)
-                        if match:
-                            return match.group(1).strip()
-            except Exception:
-                pass
-    return "unknown"
+    return get_version(pyproject_path=PROJECT_ROOT / "pyproject.toml")
 
 
 def _resolve_cli_argv(argv: Optional[list[str]]) -> list[str]:

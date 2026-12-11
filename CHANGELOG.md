@@ -7,6 +7,22 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.
 
 - Planejado para `v4.3`: adoção opcional da arquitetura *Escolha B* (`interface/queue_writer.py`).
 
+## [4.2.1] - 2026-12-11
+
+### Patch `v4.2.1` — Isolamento Estrito, Crawler Anti-Ruído, Grafo Poliglota Preciso & Ergonomia MCP/CLI
+
+- **Fatia `4.2.1-A` — Isolamento Estrito de Projeto em Busca Híbrida, `search_symbols` e `get_callers` (`core/hybrid_search.py`, `core/project_index.py`, `storage/logic.py`, `storage/store.py`, `interface/mcp_server.py`):**
+  - Endurecido o escopo estrito por `project_uuid` / `project_uuids` na busca híbrida, FTS5/BM25, `search_symbols` (FTS5 + *fallback* `LIKE` com ordenação determinística) e `get_callers`.
+- **Fatia `4.2.1-B` — Precedência `.conciergeignore`, Crawler Anti-Ruído, `dry_run` e `auto_tag` Preciso (`ingestion/crawler.py`, `ingestion/parser.py`, `ingestion/orchestrator.py`, `core/middleware.py`, `interface/mcp_server.py`):**
+  - Aplicada precedência de `.conciergeignore`, exclusão padrão de diretórios/artefatos ruidosos, modo `concierge_mine(dry_run=True)` 100% somente-leitura e detecção precisa de *tags* sem falsos positivos em comentários.
+- **Fatia `4.2.1-C` — Resolução de Chamadas Isolada por Linguagem, Go Interface Dispatch Conservador e `ast_skeleton` v2 (`ingestion/orchestrator.py`, `core/middleware.py`, `storage/store.py`):**
+  - Isolada a resolução de chamadas por linguagem e ordem determinística de registro, refinado *dispatch* conservador de interfaces em Go e priorizados módulos/símbolos de produção no `ast_skeleton` do `concierge_wakeup`.
+- **Fatia `4.2.1-D` — `concierge_load` em Lote, `scope_type="project"`, `node_summaries` por ID, `core/version.py` & Paridade CLI (`core/version.py`, `storage/store.py`, `core/middleware.py`, `interface/mcp_server.py`, `interface/cli.py`, `main.py`):**
+  - `concierge_load` passa a aceitar `node_ids` em lote (máx. 20) mantendo compatibilidade total com `node_id`, retornando `edges_out` e `edges_in` enriquecidos (`target_label`/`target_node_type`, `source_label`/`source_node_type`).
+  - `concierge_store_fact` e `concierge_list_facts` aceitam `scope_type="project"` via *alias* transparente para `("user", folder_name)` sem migração de schema SQLite (`3.9.0`).
+  - `concierge_commit` (`node_summaries`) aceita IDs numéricos com isolamento estrito por `project_uuid` e retorna `unmatched_keys`.
+  - Unificada a resolução de versão em `core/version.py` (prioridade para `pyproject.toml` local com fallback `importlib.metadata` e parser compatível com Python 3.10+) e aplicada paridade `folder_name -> UUID` em todos os subcomandos `--project` da CLI.
+
 ## [4.2.0] - 2026-12-03
 
 ### Release `v4.2.0` — AX Nativa, AST Poliglota Opcional, Mine Retomável, Esqueleto AST `$0` e Benchmark Reproduzível
