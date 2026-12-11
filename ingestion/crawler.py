@@ -24,15 +24,17 @@ Identity Preservation (Path-Agnostic ID):
 
 from __future__ import annotations
 
-import fnmatch
+import functools
 import hashlib
 import logging
 import os
+import re
+import stat
 from storage import SqliteStore
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger("grafo-concierge.crawler")
 
@@ -160,194 +162,191 @@ class CrawlReport:
 # ---------------------------------------------------------------------------
 
 class GitignoreParser:
-    """Parser for .gitignore with support for common patterns.
+    """Parser for .gitignore / .conciergeignore with ordered last-match-wins semantics.
 
     Supports:
         - Comments (# ...) and blank lines.
         - Negation (! pattern → do not ignore).
-        - Explicit directories (dir/ → directories only).
+        - Explicit directories (dir/ → directories + contents).
         - Wildcards (*, **, ?).
         - Anchored patterns (starting with /).
-
-    Limitations:
-        - Does not support nested .gitignore in subdirectories (root only).
-        - Complex patterns with ranges [a-z] are treated as simple globs.
+        - Layer ordering: DEFAULT_IGNORE_PATTERNS -> .gitignore -> .conciergeignore.
+        - Unconditional guard protecting critical secret files (.env, *.pem, *.key, id_rsa, etc.).
     """
 
+    CRITICAL_SECRET_PATTERNS: tuple[str, ...] = (
+        ".env", ".env.*",
+        "*.pem", "*.key", "*.cert", "*.der", "*.pfx", "*.p12",
+        "id_rsa", "id_dsa", "id_ed25519",
+    )
+
     def __init__(self) -> None:
-        """Initializes the parser with empty lists."""
-        self._patterns: list[str] = []
-        self._negations: list[str] = []
-        self._dir_only_patterns: list[str] = []
+        """Initializes the parser with an ordered rule list."""
+        # Ordered rules: (pattern, is_negation, dir_only)
+        self._rules: list[tuple[str, bool, bool]] = []
+
+    def _add_rule_line(self, raw_line: str) -> None:
+        """Parses a single ignore rule line and appends it preserving declaration order."""
+        stripped = raw_line.rstrip()
+        if not stripped or stripped.startswith("#"):
+            return
+
+        if stripped.endswith("\\ "):
+            stripped = stripped[:-2] + " "
+
+        is_negation = False
+        if stripped.startswith("!"):
+            is_negation = True
+            stripped = stripped[1:].strip()
+            if not stripped:
+                return
+
+        dir_only = False
+        if stripped.endswith("/"):
+            dir_only = True
+            stripped = stripped.rstrip("/")
+
+        if stripped.startswith("/"):
+            stripped = stripped[1:]
+
+        if not stripped:
+            return
+
+        if dir_only:
+            self._rules.append((stripped, is_negation, True))
+            if "/" in stripped:
+                self._rules.append((stripped + "/**", is_negation, False))
+            else:
+                self._rules.append(("**/" + stripped + "/**", is_negation, False))
+        else:
+            self._rules.append((stripped, is_negation, False))
 
     def add_patterns(self, patterns: list[str]) -> None:
-        """Adds a list of ignore patterns programmatically.
-
-        Allows loading default safety patterns (DEFAULT_IGNORE_PATTERNS)
-        without depending on a file on disk. Follows the same semantics as .gitignore.
-
-        Args:
-            patterns: List of patterns in .gitignore format.
-        """
+        """Adds a list of ignore patterns programmatically in declaration order."""
+        before = len(self._rules)
         for raw in patterns:
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if stripped.startswith("!"):
-                negation = stripped[1:].strip()
-                if negation:
-                    self._negations.append(negation)
-                continue
-            if stripped.endswith("/"):
-                self._dir_only_patterns.append(stripped.rstrip("/"))
-                self._patterns.append(stripped.rstrip("/"))
-                self._patterns.append(stripped.rstrip("/") + "/**")
-                continue
-            if stripped.startswith("/"):
-                stripped = stripped[1:]
-            self._patterns.append(stripped)
-
+            self._add_rule_line(raw)
         logger.debug(
-            "GitignoreParser.add_patterns: +%d entries → %d total patterns.",
-            len(patterns), len(self._patterns),
+            "GitignoreParser.add_patterns: +%d entries → %d total rules.",
+            len(patterns), len(self._rules) - before,
         )
 
     def load(self, gitignore_path: str) -> None:
-        """Loads and parses a .gitignore file.
-
-        Ignores blank lines and comments.
-        Negation patterns (!) are stored separately.
-        Directory patterns (ending in /) are stored separately.
-
-        Args:
-            gitignore_path: Absolute path to the .gitignore.
-        """
+        """Loads and parses an ignore file (.gitignore or .conciergeignore) in order."""
         try:
             with open(gitignore_path, "r", encoding="utf-8", errors="replace") as f:
                 raw_lines = f.readlines()
         except (OSError, IOError) as e:
-            logger.warning("Could not read .gitignore at %s: %s", gitignore_path, e)
+            logger.warning("Could not read ignore file at %s: %s", gitignore_path, e)
             return
 
+        before = len(self._rules)
         for line in raw_lines:
-            # Remove trailing whitespace (keeps leading for space patterns)
-            stripped = line.rstrip()
-
-            # Ignores empty lines and comments
-            if not stripped or stripped.startswith("#"):
-                continue
-
-            # Remove trailing escaped space (\\ at the end)
-            if stripped.endswith("\\ "):
-                stripped = stripped[:-2] + " "
-
-            # Negation patterns
-            if stripped.startswith("!"):
-                negation = stripped[1:].strip()
-                if negation:
-                    self._negations.append(negation)
-                continue
-
-            # Directory patterns (ending in /)
-            if stripped.endswith("/"):
-                self._dir_only_patterns.append(stripped.rstrip("/"))
-                # Also adds as normal pattern for directory contents
-                self._patterns.append(stripped.rstrip("/"))
-                self._patterns.append(stripped.rstrip("/") + "/**")
-                continue
-
-            # Remove leading slash (anchors to root, but we treat as relative)
-            if stripped.startswith("/"):
-                stripped = stripped[1:]
-
-            self._patterns.append(stripped)
+            self._add_rule_line(line)
 
         logger.debug(
-            "GitignoreParser: %d patterns loaded, %d negations, %d dir-only",
-            len(self._patterns), len(self._negations), len(self._dir_only_patterns),
+            "GitignoreParser: +%d rules loaded from %s (total=%d)",
+            len(self._rules) - before, gitignore_path, len(self._rules),
         )
 
     def should_ignore(self, relative_path: str, is_dir: bool = False) -> bool:
-        """Verifies if a relative path should be ignored.
+        """Verifies if a relative path should be ignored using last-match-wins precedence.
 
-        Logic follows Git semantics:
-            1. If the path matches any ignore pattern → True.
-            2. If the path matches a negation pattern → False (override).
-            3. Directory-only patterns only apply to directories.
-
-        Args:
-            relative_path: Relative path to the project root (forward slashes).
-            is_dir: True if the path is a directory.
-
-        Returns:
-            True if it should be ignored.
+        Critical secret files remain protected regardless of negation rules.
         """
-        # Normalize to forward slashes
         normalized = relative_path.replace("\\", "/")
-        # Extract basename for simple matching (e.g. 'node_modules')
-        basename = normalized.rsplit("/", 1)[-1] if "/" in normalized else normalized
+        if normalized.startswith("./"):
+            normalized = normalized[2:]
+        components = normalized.split("/")
+        basename = components[-1]
 
-        # Check negations first (override)
-        for neg_pattern in self._negations:
-            if self._matches(normalized, neg_pattern) or self._matches(basename, neg_pattern):
-                return False
-
-        # Check directory patterns
-        if is_dir:
-            for dir_pattern in self._dir_only_patterns:
-                if self._matches(normalized, dir_pattern) or self._matches(basename, dir_pattern):
+        if not is_dir:
+            for secret_pat in self.CRITICAL_SECRET_PATTERNS:
+                if self._matches(normalized, secret_pat, components, basename):
                     return True
 
-        # Check general patterns
-        for pattern in self._patterns:
-            if self._matches(normalized, pattern) or self._matches(basename, pattern):
-                return True
+        ignored = False
+        for pattern, is_negation, dir_only in self._rules:
+            if dir_only and not is_dir:
+                continue
+            if self._matches(normalized, pattern, components, basename):
+                ignored = not is_negation
 
-        return False
+        return ignored
 
     @staticmethod
-    def _matches(path: str, pattern: str) -> bool:
-        """Checks if a path matches a glob pattern.
+    @functools.lru_cache(maxsize=512)
+    def _compile_glob_regex(pattern: str) -> re.Pattern[str]:
+        """Compiles a single-segment or path glob into a cached regex matching fnmatch semantics."""
+        import fnmatch
+        flags = re.IGNORECASE if os.name == "nt" else 0
+        return re.compile(fnmatch.translate(pattern), flags)
 
-        Supports:
-            - fnmatch wildcards (*, ?, [seq])
-            - ** (recursive glob — match of any depth)
+    @staticmethod
+    @functools.lru_cache(maxsize=512)
+    def _compile_doublestar_regex(pattern: str) -> re.Pattern[str]:
+        """Compiles a gitignore-style glob containing '**' into a full-match regex."""
+        out: list[str] = ["^"]
+        i = 0
+        n = len(pattern)
+        while i < n:
+            if pattern[i:i + 4] == "/**/":
+                out.append("(?:/|/.+/)")
+                i += 4
+            elif pattern[i:i + 3] == "**/":
+                out.append("(?:.+/)?")
+                i += 3
+            elif pattern[i:i + 3] == "/**":
+                out.append("/.*")
+                i += 3
+            elif pattern[i:i + 2] == "**":
+                out.append(".*")
+                i += 2
+            elif pattern[i] == "*":
+                out.append("[^/]*")
+                i += 1
+            elif pattern[i] == "?":
+                out.append("[^/]")
+                i += 1
+            elif pattern[i] == "[":
+                end = pattern.find("]", i + 1)
+                if end != -1:
+                    out.append(pattern[i:end + 1])
+                    i = end + 1
+                else:
+                    out.append(r"\[")
+                    i += 1
+            else:
+                out.append(re.escape(pattern[i]))
+                i += 1
+        out.append("$")
+        flags = re.IGNORECASE if os.name == "nt" else 0
+        return re.compile("".join(out), flags)
 
-        Args:
-            path: Normalized path (forward slashes).
-            pattern: Glob pattern.
-
-        Returns:
-            True if the path matches the pattern.
-        """
-        # ** → any subdirectory
+    @classmethod
+    def _matches(
+        cls,
+        path: str,
+        pattern: str,
+        components: Optional[list[str]] = None,
+        basename: Optional[str] = None,
+    ) -> bool:
+        """Checks if a path matches a glob pattern (*, ?, [seq], **)."""
         if "**" in pattern:
-            # Transforms 'dir/**/file' into recursive match
-            # Splits by '**' and checks the parts
-            parts = pattern.split("**")
-            if len(parts) == 2:
-                prefix = parts[0].rstrip("/")
-                suffix = parts[1].lstrip("/")
-                if prefix and not path.startswith(prefix):
-                    return False
-                if suffix and not fnmatch.fnmatch(path.rsplit("/", 1)[-1], suffix):
-                    return False
-                if prefix and suffix:
-                    return True
-                if not prefix and suffix:
-                    return fnmatch.fnmatch(path.rsplit("/", 1)[-1], suffix)
-                if prefix and not suffix:
-                    return path.startswith(prefix)
-                return True  # ** alone → ignores everything
+            rx = cls._compile_doublestar_regex(pattern)
+            if rx.match(path):
+                return True
+            if basename is not None and basename != path:
+                return bool(rx.match(basename))
+            return False
 
-        # Pattern contains / → match against full path
+        rx = cls._compile_glob_regex(pattern)
         if "/" in pattern:
-            return fnmatch.fnmatch(path, pattern)
+            return bool(rx.match(path))
 
-        # Simple pattern → match against each component of the path
-        components = path.split("/")
-        for component in components:
-            if fnmatch.fnmatch(component, pattern):
+        parts = components if components is not None else path.split("/")
+        for component in parts:
+            if rx.match(component):
                 return True
 
         return False
@@ -380,9 +379,10 @@ class ProjectCrawler:
         ".vscode", ".mypy_cache", ".pytest_cache", "coverage",
         ".tox", "egg-info", ".eggs", ".cache", ".gradle",
         "target", "vendor", "bower_components",
+        "third_party", ".reversa", "_reversa_sdd", ".agents", ".claude", ".cursor",
     }
 
-    # Ignored FILE patterns by default (zero-config security)
+    # Ignored FILE patterns by default (zero-config security & anti-noise)
     DEFAULT_IGNORE_PATTERNS: list[str] = [
         # Security — Credentials and Keys
         ".env", ".env.*",
@@ -391,6 +391,12 @@ class ProjectCrawler:
         # Lock files — Pure noise
         "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
         "poetry.lock", "Cargo.lock", "composer.lock", "Gemfile.lock",
+        "go.sum",
+        # Bundles, minified assets, sourcemaps
+        "*.min.js", "*.min.css", "*.bundle.js", "*.iife.js", "*.map",
+        # Generated artifacts & vendored web libs
+        "public/libs/", "**/public/libs/**",
+        "**/generated/**/*.d.ts", "**/generated/**/*.min.js",
         # Logs and junk text
         "*.log", "*.txt",
         # Local databases
@@ -438,6 +444,101 @@ class ProjectCrawler:
             len(self._ignore_dirs),
         )
 
+    def _load_ignore_layers(self, root: Path) -> bool:
+        """Loads ignore patterns in 3 precedence layers and returns whether .conciergeignore exists."""
+        self._gitignore = GitignoreParser()
+
+        # Layer 1: Default safety & anti-noise patterns (zero-config)
+        self._gitignore.add_patterns(self.DEFAULT_IGNORE_PATTERNS)
+        logger.info("Default safety patterns loaded: %d rules.", len(self.DEFAULT_IGNORE_PATTERNS))
+
+        # Layer 2: Project .gitignore
+        gitignore_file = root / ".gitignore"
+        if gitignore_file.is_file():
+            self._gitignore.load(str(gitignore_file))
+            logger.info(".gitignore found and loaded: %s", gitignore_file)
+
+        # Layer 3: .conciergeignore (highest precedence)
+        concierge_ignore_file = root / ".conciergeignore"
+        has_conciergeignore = concierge_ignore_file.is_file()
+        if has_conciergeignore:
+            self._gitignore.load(str(concierge_ignore_file))
+            logger.info(".conciergeignore found and loaded: %s", concierge_ignore_file)
+
+        return has_conciergeignore
+
+    def _iter_eligible_files(
+        self,
+        root: Path,
+    ) -> Iterator[tuple[Path, str, int, FileCategory, str]]:
+        """Yields eligible files under root after applying ignore rules and size bounds."""
+        for dirpath, dirnames, filenames in os.walk(str(root), topdown=True):
+            current_dir = Path(dirpath)
+            relative_dir = current_dir.relative_to(root)
+
+            # Filter directories IN-PLACE (os.walk topdown=True respects this)
+            dirnames[:] = [
+                d for d in dirnames
+                if not self._should_ignore_dir(d, str(relative_dir / d))
+            ]
+
+            for filename in filenames:
+                filepath = current_dir / filename
+                relative_filepath = str(relative_dir / filename).replace("\\", "/")
+
+                # Skip hidden files (start with .)
+                if filename.startswith("."):
+                    continue
+
+                # Check ignore rules
+                if self._gitignore and self._gitignore.should_ignore(relative_filepath, is_dir=False):
+                    logger.debug("Ignored (.gitignore): %s", relative_filepath)
+                    continue
+
+                try:
+                    st = filepath.stat()
+                except OSError as e:
+                    logger.warning("Could not read stat of %s: %s", filepath, e)
+                    continue
+
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+
+                size_bytes = st.st_size
+
+                if size_bytes > self.MAX_FILE_SIZE_BYTES:
+                    logger.debug(
+                        "File exceeds MAX_FILE_SIZE (%d bytes): %s",
+                        size_bytes, relative_filepath,
+                    )
+                    continue
+
+                if size_bytes == 0:
+                    continue
+
+                category = self.classify_file(filename)
+                extension = Path(filename).suffix.lower()
+                yield filepath, relative_filepath, size_bytes, category, extension
+
+    def scan_eligible(self, source_path: str) -> tuple[list[dict[str, Any]], bool]:
+        """Read-only filesystem scan returning eligible file metadata without hashing or DB access."""
+        root = Path(source_path).resolve()
+        if not root.exists():
+            raise FileNotFoundError(f"source_path does not exist: {source_path}")
+        if not root.is_dir():
+            raise NotADirectoryError(f"source_path is not a directory: {source_path}")
+
+        has_conciergeignore = self._load_ignore_layers(root)
+        entries: list[dict[str, Any]] = []
+        for _filepath, relative_filepath, size_bytes, category, extension in self._iter_eligible_files(root):
+            entries.append({
+                "relative_path": relative_filepath,
+                "size_bytes": size_bytes,
+                "category": category,
+                "extension": extension,
+            })
+        return entries, has_conciergeignore
+
     def crawl(
         self,
         source_path: str,
@@ -447,7 +548,7 @@ class ProjectCrawler:
 
         Flow:
             1. Validates source_path.
-            2. Loads .gitignore (if it exists).
+            2. Loads ignore layers (defaults + .gitignore + .conciergeignore).
             3. Traverses files recursively.
             4. For each file: hash → classify → delta check.
             5. Detects orphan nodes (Garbage Collection).
@@ -475,110 +576,46 @@ class ProjectCrawler:
         logger.info("Crawl started: %s (project: %s)", root, project_uuid)
 
         # --- Load ignore patterns (3 layers) ---
-        self._gitignore = GitignoreParser()
-
-        # Layer 1: Default safety patterns (zero-config)
-        self._gitignore.add_patterns(self.DEFAULT_IGNORE_PATTERNS)
-        logger.info("Default safety patterns loaded: %d rules.", len(self.DEFAULT_IGNORE_PATTERNS))
-
-        # Layer 2: Project .gitignore
-        gitignore_file = root / ".gitignore"
-        if gitignore_file.is_file():
-            self._gitignore.load(str(gitignore_file))
-            logger.info(".gitignore found and loaded: %s", gitignore_file)
-
-        # Layer 3: .conciergeignore (Grafo Concierge specific extra rules)
-        concierge_ignore_file = root / ".conciergeignore"
-        if concierge_ignore_file.is_file():
-            self._gitignore.load(str(concierge_ignore_file))
-            logger.info(".conciergeignore found and loaded: %s", concierge_ignore_file)
+        self._load_ignore_layers(root)
 
         # --- Traverse recursively ---
         report = CrawlReport()
         current_hashes: set[str] = set()
         current_files: set[str] = set()
 
-        for dirpath, dirnames, filenames in os.walk(str(root), topdown=True):
-            current_dir = Path(dirpath)
-            relative_dir = current_dir.relative_to(root)
+        for filepath, relative_filepath, size_bytes, category, extension in self._iter_eligible_files(root):
+            # --- Compute SHA256 ---
+            file_hash = self.compute_file_hash(str(filepath))
+            if file_hash is None:
+                # Reading error — skip (already logged by compute_file_hash)
+                continue
 
-            # Filter directories IN-PLACE (os.walk topdown=True respects this)
-            dirnames[:] = [
-                d for d in dirnames
-                if not self._should_ignore_dir(d, str(relative_dir / d))
-            ]
+            current_hashes.add(file_hash)
+            current_files.add(relative_filepath)
 
-            for filename in filenames:
-                filepath = current_dir / filename
-                relative_filepath = str(relative_dir / filename).replace("\\", "/")
+            # --- Delta Check via SqliteStore ---
+            existing_node = self._store.find_node_by_hash(project_uuid, file_hash)
 
-                # Skip hidden files (start with .)
-                if filename.startswith("."):
-                    continue
+            result = CrawlResult(
+                absolute_path=str(filepath),
+                relative_path=relative_filepath,
+                file_hash=file_hash,
+                category=category,
+                extension=extension,
+                size_bytes=size_bytes,
+                is_new=(existing_node is None),
+                existing_node_id=existing_node["id"] if existing_node else None,
+            )
 
-                # Check .gitignore
-                if self._gitignore and self._gitignore.should_ignore(relative_filepath, is_dir=False):
-                    logger.debug("Ignored (.gitignore): %s", relative_filepath)
-                    continue
+            if result.is_new:
+                report.new_files.append(result)
+            else:
+                report.unchanged_files.append(result)
 
-                # Check if it is a regular and readable file
-                if not filepath.is_file():
-                    continue
-
-                # Check maximum size
-                try:
-                    size_bytes = filepath.stat().st_size
-                except OSError as e:
-                    logger.warning("Could not read stat of %s: %s", filepath, e)
-                    continue
-
-                if size_bytes > self.MAX_FILE_SIZE_BYTES:
-                    logger.debug(
-                        "File exceeds MAX_FILE_SIZE (%d bytes): %s",
-                        size_bytes, relative_filepath,
-                    )
-                    continue
-
-                # Skip empty files (0 bytes)
-                if size_bytes == 0:
-                    continue
-
-                # --- Compute SHA256 ---
-                file_hash = self.compute_file_hash(str(filepath))
-                if file_hash is None:
-                    # Reading error — skip (already logged by compute_file_hash)
-                    continue
-
-                current_hashes.add(file_hash)
-                current_files.add(relative_filepath)
-
-                # --- Classify ---
-                category = self.classify_file(filename)
-                extension = Path(filename).suffix.lower()
-
-                # --- Delta Check via SqliteStore ---
-                existing_node = self._store.find_node_by_hash(project_uuid, file_hash)
-
-                result = CrawlResult(
-                    absolute_path=str(filepath),
-                    relative_path=relative_filepath,
-                    file_hash=file_hash,
-                    category=category,
-                    extension=extension,
-                    size_bytes=size_bytes,
-                    is_new=(existing_node is None),
-                    existing_node_id=existing_node["id"] if existing_node else None,
-                )
-
-                if result.is_new:
-                    report.new_files.append(result)
-                else:
-                    report.unchanged_files.append(result)
-
-                # Count per category
-                cat_key = category.value
-                report.categories[cat_key] = report.categories.get(cat_key, 0) + 1
-                report.total_scanned += 1
+            # Count per category
+            cat_key = category.value
+            report.categories[cat_key] = report.categories.get(cat_key, 0) + 1
+            report.total_scanned += 1
 
         # --- Detect orphan nodes for Garbage Collection ---
         report.deleted_node_ids = self._detect_deleted_nodes(project_uuid, current_files)

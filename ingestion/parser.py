@@ -98,19 +98,87 @@ _JS_CLASS_RE = re.compile(
 _IMPORT_PY_RE = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))", re.MULTILINE)
 _IMPORT_JS_RE = re.compile(r"""(?:import\s+.*?from\s+['"]([^'"]+)['"]|require\s*\(\s*['"]([^'"]+)['"]\s*\))""", re.MULTILINE)
 
-# Framework/known library keywords
+# Framework/known library keywords (canonical reference; matched via _FRAMEWORK_PATTERNS)
 _FRAMEWORK_KEYWORDS: dict[str, str] = {
-    "fastapi": "fastapi", "flask": "flask", "django": "django",
+    "fastapi": "fastapi", "flask": "flask", "django": "django", "pytest": "pytest",
+    "pydantic": "pydantic", "sqlalchemy": "sqlalchemy",
     "express": "express", "react": "react", "nextjs": "nextjs",
-    "next": "nextjs", "vue": "vue", "angular": "angular",
+    "vue": "vue", "angular": "angular", "svelte": "svelte",
+    "tailwind": "tailwind", "nestjs": "nestjs", "vite": "vite",
+    "gin": "gin", "echo": "echo", "fiber": "fiber", "cobra": "cobra",
+    "tokio": "tokio", "axum": "axum", "actix": "actix", "serde": "serde",
     "pytorch": "pytorch", "torch": "pytorch", "tensorflow": "tensorflow",
-    "pandas": "pandas", "numpy": "numpy", "sqlalchemy": "sqlalchemy",
+    "pandas": "pandas", "numpy": "numpy",
     "prisma": "prisma", "sequelize": "sequelize", "mongoose": "mongoose",
     "jwt": "jwt", "oauth": "oauth", "bcrypt": "bcrypt",
     "celery": "celery", "redis": "redis", "rabbitmq": "rabbitmq",
     "graphql": "graphql", "grpc": "grpc", "websocket": "websocket",
     "docker": "docker", "kubernetes": "kubernetes", "terraform": "terraform",
 }
+
+# Extension scoping sets for language-aware tag detection
+_TAG_JS_EXTS: frozenset[str] = frozenset({
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".json", ".svelte", ".vue",
+})
+_TAG_PY_EXTS: frozenset[str] = frozenset({".py", ".toml", ".txt", ".cfg", ".ini"})
+_TAG_GO_EXTS: frozenset[str] = frozenset({".go", ".mod"})
+_TAG_RUST_EXTS: frozenset[str] = frozenset({".rs", ".toml"})
+
+# Compiled (pattern, tag, allowed_extensions_or_None) rules — avoids raw substring false positives
+_FRAMEWORK_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[frozenset[str]]], ...] = (
+    # JS / TS / Web frameworks
+    (re.compile(r"""(?:from\s+["']next(?:/|["'])|require\s*\(\s*["']next(?:/|["'])\s*\)|["']next["']\s*:|\bnext\.config\b|\bnext/(?:navigation|router|app|link|image|head|headers|server|font)\b|\bnextjs\b)""", re.IGNORECASE), "nextjs", _TAG_JS_EXTS),
+    (re.compile(r"""(?:from\s+["']express["']|require\s*\(\s*["']express["']\s*\)|["']express["']\s*:|\bexpress\s*\(\s*\))""", re.IGNORECASE), "express", _TAG_JS_EXTS),
+    (re.compile(r"""(?:from\s+["']react(?:/|-dom|["'])|require\s*\(\s*["']react(?:/|-dom|["'])\s*\)|["']react["']\s*:|\bReact\.)"""), "react", _TAG_JS_EXTS),
+    (re.compile(r"""(?:from\s+["']vue(?:/|["'])|require\s*\(\s*["']vue["']\s*\)|["']vue["']\s*:)""", re.IGNORECASE), "vue", _TAG_JS_EXTS),
+    (re.compile(r"""(?:from\s+["']@angular/|["']@angular/[^"']+["']\s*:|\bNgModule\b)"""), "angular", _TAG_JS_EXTS),
+    (re.compile(r"""(?:from\s+["']svelte(?:/|["'])|["']svelte["']\s*:)""", re.IGNORECASE), "svelte", _TAG_JS_EXTS),
+    (re.compile(r"""(?:["']tailwindcss["']\s*:|\btailwindcss\b|\btailwind\.config\b)""", re.IGNORECASE), "tailwind", _TAG_JS_EXTS),
+    (re.compile(r"""(?:from\s+["']@nestjs/|["']@nestjs/[^"']+["']\s*:)"""), "nestjs", _TAG_JS_EXTS),
+    (re.compile(r"""(?:from\s+["']vite["']|["']vite["']\s*:|\bvite\.config\b)""", re.IGNORECASE), "vite", _TAG_JS_EXTS),
+    (re.compile(r"\bprisma\b", re.IGNORECASE), "prisma", _TAG_JS_EXTS),
+    (re.compile(r"\bsequelize\b", re.IGNORECASE), "sequelize", _TAG_JS_EXTS),
+    (re.compile(r"\bmongoose\b", re.IGNORECASE), "mongoose", _TAG_JS_EXTS),
+    # Python frameworks & libraries
+    (re.compile(r"\bfastapi\b", re.IGNORECASE), "fastapi", _TAG_PY_EXTS),
+    (re.compile(r"\bdjango\b", re.IGNORECASE), "django", _TAG_PY_EXTS),
+    (re.compile(r"\bflask\b", re.IGNORECASE), "flask", _TAG_PY_EXTS),
+    (re.compile(r"\bpytest\b", re.IGNORECASE), "pytest", _TAG_PY_EXTS),
+    (re.compile(r"\bpydantic\b", re.IGNORECASE), "pydantic", _TAG_PY_EXTS),
+    (re.compile(r"\bsqlalchemy\b", re.IGNORECASE), "sqlalchemy", _TAG_PY_EXTS),
+    (re.compile(r"\b(?:pytorch|torch)\b", re.IGNORECASE), "pytorch", _TAG_PY_EXTS),
+    (re.compile(r"\btensorflow\b", re.IGNORECASE), "tensorflow", _TAG_PY_EXTS),
+    (re.compile(r"\bpandas\b", re.IGNORECASE), "pandas", _TAG_PY_EXTS),
+    (re.compile(r"\bnumpy\b", re.IGNORECASE), "numpy", _TAG_PY_EXTS),
+    (re.compile(r"\bcelery\b", re.IGNORECASE), "celery", _TAG_PY_EXTS),
+    # Go frameworks
+    (re.compile(r"github\.com/gin-gonic/gin"), "gin", _TAG_GO_EXTS),
+    (re.compile(r"github\.com/labstack/echo"), "echo", _TAG_GO_EXTS),
+    (re.compile(r"github\.com/gofiber/fiber"), "fiber", _TAG_GO_EXTS),
+    (re.compile(r"github\.com/spf13/cobra"), "cobra", _TAG_GO_EXTS),
+    # Rust frameworks
+    (re.compile(r"\btokio\b"), "tokio", _TAG_RUST_EXTS),
+    (re.compile(r"\baxum\b"), "axum", _TAG_RUST_EXTS),
+    (re.compile(r"\bactix(?:_web|-web)?\b"), "actix", _TAG_RUST_EXTS),
+    (re.compile(r"\bserde\b"), "serde", _TAG_RUST_EXTS),
+    # Cross-language infrastructure / protocols (word-boundary guarded)
+    (re.compile(r"\bjwt\b", re.IGNORECASE), "jwt", None),
+    (re.compile(r"\boauth\b", re.IGNORECASE), "oauth", None),
+    (re.compile(r"\bbcrypt\b", re.IGNORECASE), "bcrypt", None),
+    (re.compile(r"\bredis\b", re.IGNORECASE), "redis", None),
+    (re.compile(r"\brabbitmq\b", re.IGNORECASE), "rabbitmq", None),
+    (re.compile(r"\bgraphql\b", re.IGNORECASE), "graphql", None),
+    (re.compile(r"\bgrpc\b", re.IGNORECASE), "grpc", None),
+    (re.compile(r"\bwebsocket\b", re.IGNORECASE), "websocket", None),
+    (re.compile(r"\bdocker\b", re.IGNORECASE), "docker", None),
+    (re.compile(r"\bkubernetes\b", re.IGNORECASE), "kubernetes", None),
+    (re.compile(r"\bterraform\b", re.IGNORECASE), "terraform", None),
+)
+
+_DOC_KEYWORD_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"\b{kw}\b", re.IGNORECASE), kw)
+    for kw in ("api", "auth", "database", "deploy", "migration", "security", "testing")
+)
 
 # ---------------------------------------------------------------------------
 # FileParser
@@ -175,7 +243,7 @@ class FileParser:
         for chunk in chunks:
             chunk.category = category
             if not chunk.detected_tags:
-                chunk.detected_tags = self._detect_tags(chunk.content, category)
+                chunk.detected_tags = self._detect_tags(chunk.content, category, ext=ext)
 
         return chunks
 
@@ -671,7 +739,7 @@ class FileParser:
                     start_line=defn["start_line"],
                     end_line=defn["end_line"],
                     symbol_name=defn["name"],
-                    detected_tags=self._detect_tags(content, FileCategory.CODE),
+                    detected_tags=self._detect_tags(content, FileCategory.CODE, ext=ext),
                     estimated_tokens=tokens,
                     parse_quality="AST",
                 )
@@ -819,7 +887,7 @@ class FileParser:
                     start_line=start,
                     end_line=end,
                     symbol_name=name,
-                    detected_tags=self._detect_tags(block_text, FileCategory.CODE),
+                    detected_tags=self._detect_tags(block_text, FileCategory.CODE, ext=".py"),
                     estimated_tokens=tokens,
                     parse_quality="AST",
                 )
@@ -876,7 +944,7 @@ class FileParser:
                     start_line=1,
                     end_line=first_boundary_line - 1,
                     symbol_name="<module>",
-                    detected_tags=self._detect_tags(module_text, FileCategory.CODE),
+                    detected_tags=self._detect_tags(module_text, FileCategory.CODE, ext=Path(rel_path).suffix.lower()),
                     estimated_tokens=self._estimate_tokens(module_text),
                     parse_quality="DEGRADED",
                 ))
@@ -929,7 +997,7 @@ class FileParser:
                     start_line=line_no,
                     end_line=end_line,
                     symbol_name=name,
-                    detected_tags=self._detect_tags(block_text, FileCategory.CODE),
+                    detected_tags=self._detect_tags(block_text, FileCategory.CODE, ext=Path(rel_path).suffix.lower()),
                     estimated_tokens=tokens,
                     parse_quality="DEGRADED",
                 ))
@@ -983,7 +1051,7 @@ class FileParser:
                 start_line=1,
                 end_line=len(lines),
                 symbol_name="<document>",
-                detected_tags=self._detect_tags(source, FileCategory.DOC),
+                detected_tags=self._detect_tags(source, FileCategory.DOC, ext=Path(rel_path).suffix.lower()),
                 estimated_tokens=self._estimate_tokens(source),
                 parse_quality="STRUCTURED",
             )]
@@ -1053,7 +1121,7 @@ class FileParser:
                     start_line=line_no,
                     end_line=end_line,
                     symbol_name=section_name,
-                    detected_tags=self._detect_tags(section_text, FileCategory.DOC),
+                    detected_tags=self._detect_tags(section_text, FileCategory.DOC, ext=Path(rel_path).suffix.lower()),
                     estimated_tokens=tokens,
                     parse_quality="STRUCTURED",
                 ))
@@ -1081,7 +1149,7 @@ class FileParser:
                 start_line=1,
                 end_line=source.count("\n") + 1,
                 symbol_name=Path(rel_path).name,
-                detected_tags=self._detect_tags(source, FileCategory.CONFIG),
+                detected_tags=self._detect_tags(source, FileCategory.CONFIG, ext=Path(rel_path).suffix.lower()),
                 estimated_tokens=tokens,
                 parse_quality="STRUCTURED",
             )]
@@ -1119,7 +1187,7 @@ class FileParser:
                 start_line=1,
                 end_line=source.count("\n") + 1,
                 symbol_name=Path(rel_path).name,
-                detected_tags=self._detect_tags(source, category),
+                detected_tags=self._detect_tags(source, category, ext=Path(rel_path).suffix.lower()),
                 estimated_tokens=tokens,
                 parse_quality="DEGRADED",
             )]
@@ -1151,6 +1219,7 @@ class FileParser:
         chunks: list[ParsedChunk] = []
         chunk_idx = start_idx
         max_chars = self._max_tokens * 4  # inverse heuristic
+        ext = Path(rel_path).suffix.lower()
 
         current_lines: list[str] = []
         current_start = base_line
@@ -1174,7 +1243,7 @@ class FileParser:
                     start_line=current_start,
                     end_line=current_start + len(current_lines) - 1,
                     symbol_name=f"{base_name}[{chunk_idx - start_idx}]",
-                    detected_tags=self._detect_tags(block, category),
+                    detected_tags=self._detect_tags(block, category, ext=ext),
                     estimated_tokens=self._estimate_tokens(block),
                     parse_quality=parse_quality,
                 ))
@@ -1199,7 +1268,7 @@ class FileParser:
                     start_line=current_start,
                     end_line=current_start + len(current_lines) - 1,
                     symbol_name=f"{base_name}[{chunk_idx - start_idx}]" if chunks else base_name,
-                    detected_tags=self._detect_tags(block, category),
+                    detected_tags=self._detect_tags(block, category, ext=ext),
                     estimated_tokens=self._estimate_tokens(block),
                     parse_quality=parse_quality,
                 ))
@@ -1229,35 +1298,45 @@ class FileParser:
     # TAG DETECTION
     # ===================================================================
 
-    def _detect_tags(self, content: str, category: FileCategory) -> list[str]:
-        """Detects automatic tags based on the content."""
+    def _detect_tags(self, content: str, category: FileCategory, ext: str = "") -> list[str]:
+        """Detects automatic tags using language scoping and precise regexes."""
         tags: set[str] = set()
 
-        content_lower = content.lower()
+        ext_norm = ext.lower().strip()
+        if ext_norm and not ext_norm.startswith("."):
+            ext_norm = Path(ext_norm).suffix.lower()
 
         if category == FileCategory.CODE:
-            # Extracts Python imports
-            for m in _IMPORT_PY_RE.finditer(content):
-                mod = (m.group(1) or m.group(2) or "").split(".")[0].lower()
-                if mod:
-                    tags.add(mod)
-            # Extracts JS/TS imports
-            for m in _IMPORT_JS_RE.finditer(content):
-                mod = (m.group(1) or m.group(2) or "")
-                mod = mod.strip("./").split("/")[0].lower()
-                if mod and not mod.startswith("."):
-                    tags.add(mod)
+            # Extract Python imports only for Python or unknown extensions
+            if not ext_norm or ext_norm in _TAG_PY_EXTS:
+                for m in _IMPORT_PY_RE.finditer(content):
+                    mod = (m.group(1) or m.group(2) or "").split(".")[0].lower()
+                    if mod:
+                        tags.add(mod)
+            # Extract JS/TS imports only for JS/TS or unknown extensions
+            if not ext_norm or ext_norm in _TAG_JS_EXTS:
+                for m in _IMPORT_JS_RE.finditer(content):
+                    mod = (m.group(1) or m.group(2) or "")
+                    mod = mod.strip("./").split("/")[0].lower()
+                    if mod and not mod.startswith("."):
+                        tags.add(mod)
 
-        # Detects known frameworks
-        for keyword, tag in _FRAMEWORK_KEYWORDS.items():
-            if keyword in content_lower:
+        if ext_norm == ".vue":
+            tags.add("vue")
+        elif ext_norm == ".svelte":
+            tags.add("svelte")
+
+        # Detect known frameworks with extension scoping & boundary-guarded regexes
+        for pattern, tag, allowed_exts in _FRAMEWORK_PATTERNS:
+            if allowed_exts is not None and ext_norm and ext_norm not in allowed_exts:
+                continue
+            if pattern.search(content):
                 tags.add(tag)
 
-        # For docs: detects technical keywords
+        # For docs: detect technical keywords with word boundaries
         if category == FileCategory.DOC:
-            doc_keywords = ["api", "auth", "database", "deploy", "migration", "security", "testing"]
-            for kw in doc_keywords:
-                if kw in content_lower:
+            for pattern, kw in _DOC_KEYWORD_PATTERNS:
+                if pattern.search(content):
                     tags.add(kw)
 
         return sorted(tags)

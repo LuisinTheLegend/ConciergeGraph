@@ -102,11 +102,12 @@ _gc = None               # type: ignore[assignment]
 
 _MCP_INSTRUCTIONS: str = (
     "Grafo Concierge — Persistent Code & Memory Graph workflow:\n"
-    "1. Session start: call concierge_wakeup (accepts project UUID or folder_name) to restore Context Compass, ast_skeleton, commits, semantic facts, and core_memory.\n"
-    "2. Investigation: call concierge_search (use node_types=['CLASS','FUNCTION','METHOD'] to target code) and concierge_load before reading multiple files.\n"
-    "3. Durable memory: save architectural decisions with concierge_store_fact and permanent rules with concierge_set_memory.\n"
-    "4. Wrap-up: close milestones with concierge_commit (provide phase, updated_pointers, and optional node_summaries for $0 write-back).\n"
-    "5. Governance: starts in PLANNING (read-only); mutations require EXECUTION and destructive tools (delete_project, reset_collection) require MAINTENANCE via GRAFO_DEFAULT_STATE."
+    "1. Preflight: before first mining a new project, run concierge_mine(dry_run=True) and add .conciergeignore if noisy (tests, vendored libs, generated files).\n"
+    "2. Session start: call concierge_wakeup (accepts project UUID or folder_name) to restore Context Compass, ast_skeleton, commits, semantic facts, and core_memory.\n"
+    "3. Investigation: call concierge_search (use node_types=['CLASS','FUNCTION','METHOD'] to target code) and concierge_load before reading multiple files.\n"
+    "4. Durable memory: save architectural decisions with concierge_store_fact and permanent rules with concierge_set_memory.\n"
+    "5. Wrap-up: close milestones with concierge_commit (provide phase, updated_pointers, and optional node_summaries for $0 write-back).\n"
+    "6. Governance: starts in PLANNING (read-only); mutations require EXECUTION and destructive tools (delete_project, reset_collection) require MAINTENANCE via GRAFO_DEFAULT_STATE."
 )
 
 
@@ -501,10 +502,11 @@ class GrafoConciergeServer:
             description=(
                 "Ingests a project from the filesystem into the Memory Graph using a "
                 "100% local and deterministic pipeline by default (summarize=False). "
-                "Crawls the directory, parses AST/semantic chunks into SQLite + FTS5, "
-                "and persists embeddings in resumable batches to ChromaDB or Qdrant "
-                "within time_budget_seconds (default 90.0s). If status == 'partial', "
-                "call concierge_mine again to resume the remaining embeddings."
+                "Pass dry_run=True for a fast, 100% read-only preflight inventory and "
+                ".conciergeignore suggestions before indexing. Otherwise crawls, parses "
+                "AST/semantic chunks into SQLite + FTS5, and persists embeddings in "
+                "resumable batches to ChromaDB within time_budget_seconds (default 90.0s). "
+                "If status == 'partial', call concierge_mine again to resume."
             ),
         )
         def concierge_mine(
@@ -513,8 +515,9 @@ class GrafoConciergeServer:
             auto_tag: bool = True,
             time_budget_seconds: Optional[float] = 90.0,
             summarize: bool = False,
+            dry_run: bool = False,
         ) -> dict:
-            """Ingests a project in the Memory Graph.
+            """Ingests a project in the Memory Graph (or runs a read-only preflight when dry_run=True).
 
             Args:
                 path: Absolute path of the directory to ingest.
@@ -522,9 +525,10 @@ class GrafoConciergeServer:
                 auto_tag: If True, extracts tags automatically from files.
                 time_budget_seconds: Time budget in seconds for batched embedding/repair (default 90.0).
                 summarize: If True, runs LLM L0 summarization during ingestion (default False).
+                dry_run: If True, runs a read-only preflight without writing to SQLite/ChromaDB (default False).
 
             Returns:
-                Dictionary with ingestion report (MCP-compatible).
+                Dictionary with ingestion or preflight report (MCP-compatible).
             """
             return server._handle_mine(
                 path,
@@ -532,6 +536,7 @@ class GrafoConciergeServer:
                 auto_tag,
                 time_budget_seconds=time_budget_seconds,
                 summarize=summarize,
+                dry_run=dry_run,
             )
 
         # --- concierge_search ---
@@ -1268,29 +1273,32 @@ class GrafoConciergeServer:
         self,
         path: str,
         project_identifier: str,
-        auto_tag: bool,
+        auto_tag: bool = True,
         time_budget_seconds: Optional[float] = 90.0,
         summarize: bool = False,
+        dry_run: bool = False,
     ) -> dict:
         """Handler for concierge_mine — delegates to Facade."""
         t0 = time.perf_counter()
 
         try:
-            # Resolve project: existing UUID/name → auto-register if not found
+            # Resolve project: existing UUID/name → auto-register if not found (skipped on dry_run)
             try:
                 project_uuid = self._resolve_project_identifier(project_identifier)
                 project = self._gc.store.get_project(project_uuid)
                 project_name = project.get("folder_name", project_identifier)
             except ValueError:
-                # Project not found → auto-register under the path's basename
                 project_name = os.path.basename(path.rstrip(r"\/")) or project_identifier
-                project_uuid = self._gc.register_project(
-                    folder_name=project_name,
-                    summary=f"Project ingested from: {path}",
-                )
+                if dry_run:
+                    project_uuid = None
+                else:
+                    project_uuid = self._gc.register_project(
+                        folder_name=project_name,
+                        summary=f"Project ingested from: {path}",
+                    )
 
-            # Signals Idle-Lock for the Janitor
-            if self._janitor:
+            # Signals Idle-Lock for the Janitor only on real ingestion
+            if not dry_run and self._janitor:
                 self._janitor.signal_mine_start()
 
             try:
@@ -1300,9 +1308,10 @@ class GrafoConciergeServer:
                     auto_tag=auto_tag,
                     summarize=summarize,
                     time_budget_seconds=time_budget_seconds,
+                    dry_run=dry_run,
                 )
             finally:
-                if self._janitor:
+                if not dry_run and self._janitor:
                     self._janitor.signal_mine_end()
 
             elapsed = time.perf_counter() - t0
@@ -1315,9 +1324,12 @@ class GrafoConciergeServer:
             })
 
             logger.info(
-                "concierge_mine OK: %s → %d files, %d nodes, %.2fs",
-                project_name, result.get("files_processed", 0),
-                result.get("nodes_created", 0), elapsed,
+                "concierge_mine OK: %s → %d files, %d nodes, %.2fs (dry_run=%s)",
+                project_name,
+                result.get("files_eligible", result.get("files_processed", 0)),
+                result.get("nodes_created", 0),
+                elapsed,
+                dry_run,
             )
             return result
 

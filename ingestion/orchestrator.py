@@ -81,10 +81,18 @@ class IngestionResult:
     parse_quality: dict[str, int] = field(default_factory=lambda: {
         "AST": 0, "DEGRADED": 0, "STRUCTURED": 0
     })
+    dry_run: bool = False
+    files_eligible: int = 0
+    has_conciergeignore: bool = False
+    estimated_bytes: int = 0
+    top_directories: list[dict[str, Any]] = field(default_factory=list)
+    extensions_breakdown: dict[str, int] = field(default_factory=dict)
+    suggested_ignores: list[dict[str, Any]] = field(default_factory=list)
+    advisory: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Converts to dict compatible with MCP response."""
-        return {
+        payload: dict[str, Any] = {
             "files_processed": self.files_processed,
             "categories": self.categories,
             "nodes_created": self.nodes_created,
@@ -100,7 +108,19 @@ class IngestionResult:
             "embeddings_pending": self.embeddings_pending,
             "resume_hint": self.resume_hint,
             "parse_quality": self.parse_quality,
+            "dry_run": self.dry_run,
         }
+        if self.dry_run:
+            payload.update({
+                "files_eligible": self.files_eligible,
+                "has_conciergeignore": self.has_conciergeignore,
+                "estimated_bytes": self.estimated_bytes,
+                "top_directories": self.top_directories,
+                "extensions_breakdown": self.extensions_breakdown,
+                "suggested_ignores": self.suggested_ignores,
+                "advisory": self.advisory,
+            })
+        return payload
 
 
 def build_vector_metadata(
@@ -162,17 +182,18 @@ class IngestionManager:
 
     def mine(
         self,
-        project_uuid: str,
+        project_uuid: Optional[str],
         source_path: str,
         auto_tag: bool = True,
         summarize: bool = False,
         time_budget_seconds: Optional[float] = None,
         embed_batch_size: int = 64,
+        dry_run: bool = False,
     ) -> IngestionResult:
-        """Executes the complete ingestion pipeline for a project.
+        """Executes the complete ingestion pipeline (or read-only preflight if dry_run=True)."""
+        if dry_run:
+            return self._dry_run_preflight(source_path)
 
-        This is the main method called by the concierge_mine MCP Tool.
-        """
         t0 = time.perf_counter()
         result = IngestionResult()
         embed_batch_size = max(1, int(embed_batch_size))
@@ -392,6 +413,149 @@ class IngestionManager:
     # ===================================================================
     # ETAPAS DO PIPELINE
     # ===================================================================
+
+    def _dry_run_preflight(self, source_path: str) -> IngestionResult:
+        """100% read-only preflight scan returning eligibility inventory and ignore suggestions."""
+        entries, has_conciergeignore = self._crawler.scan_eligible(source_path)
+
+        categories: dict[str, int] = {"code": 0, "doc": 0, "config": 0, "unknown": 0}
+        dir_stats: dict[str, list[int]] = {}
+        ext_counts: dict[str, int] = {}
+        estimated_bytes = 0
+
+        for entry in entries:
+            rel = entry["relative_path"]
+            size = int(entry["size_bytes"])
+            cat_val = entry["category"].value if hasattr(entry["category"], "value") else str(entry["category"])
+            ext = entry["extension"] or "<no_ext>"
+
+            estimated_bytes += size
+            categories[cat_val] = categories.get(cat_val, 0) + 1
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+
+            top_dir = rel.split("/", 1)[0] if "/" in rel else "."
+            if top_dir not in dir_stats:
+                dir_stats[top_dir] = [0, 0]
+            dir_stats[top_dir][0] += 1
+            dir_stats[top_dir][1] += size
+
+        top_directories = [
+            {"dir": d, "files": stats[0], "bytes": stats[1]}
+            for d, stats in sorted(
+                dir_stats.items(),
+                key=lambda item: (-item[1][0], -item[1][1], item[0]),
+            )[:10]
+        ]
+        extensions_breakdown = dict(
+            sorted(ext_counts.items(), key=lambda item: (-item[1], item[0]))[:12]
+        )
+
+        # Deterministic ignore suggestions (up to 8)
+        files_eligible = len(entries)
+        suggestions: list[dict[str, Any]] = []
+
+        test_buckets: dict[str, set[str]] = {
+            "*_test.go": set(),
+            "*.test.*": set(),
+            "*.spec.*": set(),
+            "tests/": set(),
+            "__tests__/": set(),
+        }
+        dts_files: list[tuple[str, int]] = []
+        high_vol_dirs: dict[str, int] = {
+            "examples": 0,
+            "fixtures": 0,
+            "testdata": 0,
+            "migrations": 0,
+            "docs": 0,
+        }
+        large_files: list[tuple[str, int]] = []
+
+        for entry in entries:
+            rel = entry["relative_path"]
+            size = int(entry["size_bytes"])
+            lower_rel = rel.lower()
+            parts = lower_rel.split("/")
+            base = parts[-1]
+
+            if base.endswith("_test.go"):
+                test_buckets["*_test.go"].add(rel)
+            if ".test." in base:
+                test_buckets["*.test.*"].add(rel)
+            if ".spec." in base:
+                test_buckets["*.spec.*"].add(rel)
+            if "tests" in parts[:-1]:
+                test_buckets["tests/"].add(rel)
+            if "__tests__" in parts[:-1]:
+                test_buckets["__tests__/"].add(rel)
+
+            if lower_rel.endswith(".d.ts"):
+                dts_files.append((rel, size))
+
+            for d_name in high_vol_dirs:
+                if d_name in parts[:-1]:
+                    high_vol_dirs[d_name] += 1
+
+            if size > 100 * 1024:
+                large_files.append((rel, size))
+
+        unique_test_files: set[str] = set().union(*test_buckets.values())
+        if len(unique_test_files) >= 10 or (
+            files_eligible > 0 and (len(unique_test_files) / files_eligible) >= 0.20
+        ):
+            for pat, matched in sorted(
+                test_buckets.items(),
+                key=lambda item: (-len(item[1]), item[0]),
+            ):
+                if matched:
+                    suggestions.append({
+                        "pattern": pat,
+                        "reason": f"Test files add volume ({len(matched)} files) — exclude if focusing on runtime code",
+                        "files_affected": len(matched),
+                    })
+
+        if len(dts_files) >= 3 or any(sz > 50 * 1024 for _, sz in dts_files):
+            suggestions.append({
+                "pattern": "*.d.ts",
+                "reason": f"TypeScript declaration files detected ({len(dts_files)} files)",
+                "files_affected": len(dts_files),
+            })
+
+        for d_name, count in sorted(high_vol_dirs.items(), key=lambda item: (-item[1], item[0])):
+            if count >= 15:
+                suggestions.append({
+                    "pattern": f"{d_name}/",
+                    "reason": f"High-volume directory '{d_name}/' ({count} files)",
+                    "files_affected": count,
+                })
+
+        for rel, size in sorted(large_files, key=lambda item: (-item[1], item[0]))[:3]:
+            suggestions.append({
+                "pattern": rel,
+                "reason": f"Large file ({round(size / 1024, 1)} KB) — likely generated, vendored, or fixture data",
+                "files_affected": 1,
+            })
+
+        suggestions = suggestions[:8]
+        advisory: Optional[str] = None
+        if not has_conciergeignore and suggestions:
+            advisory = (
+                "No .conciergeignore found at project root. Consider creating .conciergeignore "
+                "with the suggested patterns before running full concierge_mine."
+            )
+
+        return IngestionResult(
+            status="dry_run",
+            dry_run=True,
+            files_eligible=files_eligible,
+            has_conciergeignore=has_conciergeignore,
+            estimated_bytes=estimated_bytes,
+            categories=categories,
+            top_directories=top_directories,
+            extensions_breakdown=extensions_breakdown,
+            suggested_ignores=suggestions,
+            advisory=advisory,
+        )
 
     def _step_crawl(self, source_path: str, project_uuid: str) -> CrawlReport:
         """Step 1: Filesystem scan."""

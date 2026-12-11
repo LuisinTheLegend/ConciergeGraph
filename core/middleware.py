@@ -586,12 +586,13 @@ class GrafoConcierge:
 
     def mine(
         self,
-        project_uuid: str,
+        project_uuid: Optional[str],
         source_path: str,
         auto_tag: bool = True,
         summarize: bool = False,
         time_budget_seconds: Optional[float] = None,
         embed_batch_size: int = 64,
+        dry_run: bool = False,
     ) -> dict:
         """Runs the complete ingestion pipeline (concierge mine).
 
@@ -623,6 +624,8 @@ class GrafoConcierge:
                 kwargs["time_budget_seconds"] = time_budget_seconds
             if has_var_kw or "embed_batch_size" in params:
                 kwargs["embed_batch_size"] = embed_batch_size
+            if has_var_kw or "dry_run" in params:
+                kwargs["dry_run"] = dry_run
         except (ValueError, TypeError):
             pass
 
