@@ -126,23 +126,40 @@ class ProjectIndex:
     # STRICT SCOPING — UUID Resolution for search
     # ===================================================================
 
+    @staticmethod
+    def _is_restricted(project: dict) -> bool:
+        """Returns True when a project's privacy_level is RESTRICTED."""
+        return str(project.get("privacy_level") or "PUBLIC").strip().upper() == "RESTRICTED"
+
     def resolve_scoped_uuids(
         self,
         project_uuid: str,
         include_references: bool = False,
         all_wings: bool = False,
+        include_wing_peers: bool = False,
     ) -> list[str]:
         """Resolves the list of project_uuids for Strict Scoping.
 
-        Modes:
-            - Default: Only projects of the same Primary Wing.
-            - include_references=True: Primary + Reference Wings.
-            - all_wings=True: All projects in the system.
+        Rules:
+            1. Anchor project (`project_uuid`) is always included when provided
+               and registered (even if RESTRICTED).
+            2. Default (`all_wings=False`, `include_wing_peers=False`): strict
+               per-project isolation — never leaks peers sharing `primary_wing`.
+               - If `include_references=True`, includes projects whose
+                 `primary_wing` is in the anchor's explicit `reference_wings`
+                 and whose `privacy_level != 'RESTRICTED'`.
+               - If `include_wing_peers=True`, includes peers sharing the same
+                 `primary_wing` whose `privacy_level != 'RESTRICTED'`.
+            3. `all_wings=True`: includes anchor + all other projects whose
+               `privacy_level != 'RESTRICTED'`. RESTRICTED projects are never
+               exposed to searches originating from another project.
 
         Args:
-            project_uuid: Anchor project UUID.
-            include_references: Include Reference Wings.
-            all_wings: Include all wings (ignores scoping).
+            project_uuid: Anchor project UUID (may be empty when `all_wings=True`).
+            include_references: Include explicit Reference Wings.
+            all_wings: Include all non-RESTRICTED projects across all wings.
+            include_wing_peers: Opt-in to include non-RESTRICTED peers in the
+                same `primary_wing` (used by `find_similar_projects`).
 
         Returns:
             List of project UUIDs in the scope of the search.
@@ -150,25 +167,49 @@ class ProjectIndex:
         all_projects = self._store.list_projects()
 
         if all_wings:
-            return [p["uuid"] for p in all_projects]
+            scoped: list[str] = []
+            seen: set[str] = set()
+            if project_uuid:
+                for p in all_projects:
+                    if p["uuid"] == project_uuid:
+                        scoped.append(project_uuid)
+                        seen.add(project_uuid)
+                        break
+            for p in all_projects:
+                uid = p["uuid"]
+                if uid in seen or self._is_restricted(p):
+                    continue
+                scoped.append(uid)
+                seen.add(uid)
+            logger.debug(
+                "Strict Scoping (all_wings): projeto=%s, projetos_no_escopo=%d",
+                project_uuid, len(scoped),
+            )
+            return scoped
 
-        # Assemble the set of wings in scope
+        # Validate anchor exists and resolve its Primary Wing
         primary = self.get_primary_wing(project_uuid)
-        target_wings = {primary}
+        scoped = [project_uuid]
+        seen = {project_uuid}
 
+        allowed_peer_wings: set[str] = set()
+        if include_wing_peers:
+            allowed_peer_wings.add(primary)
         if include_references:
-            ref_wings = self.get_reference_wings(project_uuid)
-            target_wings.update(ref_wings)
+            allowed_peer_wings.update(self.get_reference_wings(project_uuid))
 
-        # Filter projects that belong to the wings in scope
-        scoped = [
-            p["uuid"] for p in all_projects
-            if p.get("primary_wing", self._config.default_wing) in target_wings
-        ]
+        if allowed_peer_wings:
+            for p in all_projects:
+                uid = p["uuid"]
+                if uid in seen or self._is_restricted(p):
+                    continue
+                if p.get("primary_wing", self._config.default_wing) in allowed_peer_wings:
+                    scoped.append(uid)
+                    seen.add(uid)
 
         logger.debug(
-            "Strict Scoping: projeto=%s, wings=%s, projetos_no_escopo=%d",
-            project_uuid, target_wings, len(scoped),
+            "Strict Scoping: projeto=%s, peer_wings=%s, projetos_no_escopo=%d",
+            project_uuid, allowed_peer_wings, len(scoped),
         )
         return scoped
 
@@ -201,6 +242,7 @@ class ProjectIndex:
             project_uuid,
             include_references=include_references,
             all_wings=all_wings,
+            include_wing_peers=True,
         )
 
         # Remove the anchor project from the list

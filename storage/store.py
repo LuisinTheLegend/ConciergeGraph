@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -306,6 +307,29 @@ class SqliteStore:
                 rows = conn.execute(sql, tuple(chunk)).fetchall()
             for r in rows:
                 mapping[r["id"]] = r["node_type"]
+        return mapping
+
+    def get_node_scope_metadata_batch(self, node_ids: list[int] | set[int]) -> dict[int, dict]:
+        """Returns a mapping of node_id -> {project_uuid, status, node_type} for active/scope checks."""
+        if not node_ids:
+            return {}
+        id_list = list(node_ids)
+        mapping: dict[int, dict] = {}
+        for i in range(0, len(id_list), 500):
+            chunk = id_list[i:i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                f"SELECT id, project_uuid, status, node_type "
+                f"FROM nodes WHERE id IN ({placeholders})"
+            )
+            with self._conn_mgr.read() as conn:
+                rows = conn.execute(sql, tuple(chunk)).fetchall()
+            for r in rows:
+                mapping[r["id"]] = {
+                    "project_uuid": r["project_uuid"],
+                    "status": r["status"],
+                    "node_type": r["node_type"],
+                }
         return mapping
 
     def get_lightweight_topology(self, project_uuid: Optional[str] = None) -> dict[str, list[dict]]:
@@ -796,10 +820,16 @@ class SqliteStore:
         node_type: Optional[str] = None,
         limit: int = 20,
         node_types: Optional[list[str]] = None,
+        project_uuids: Optional[list[str]] = None,
     ) -> list[dict]:
         """FTS5 search with normalized BM25 (concierge_search - frequency component)."""
         return self._logic.fts_search(
-            query, project_uuid, node_type, limit, node_types=node_types
+            query,
+            project_uuid,
+            node_type,
+            limit,
+            node_types=node_types,
+            project_uuids=project_uuids,
         )
 
     def hybrid_search_score(self, node_id: int, vector_score: float, fts_score: float) -> dict:
@@ -834,31 +864,122 @@ class SqliteStore:
         """Mass decay for the Background Janitor."""
         return self._logic.bulk_decay_stale_trajectories(project_uuid, stale_threshold_days)
 
-    def search_symbols(self, query: str, project_uuid: Optional[str] = None, limit: int = 50) -> list[dict]:
-        """Searches for indexed classes, methods, and functions using FTS5."""
-        safe_query = query.replace('"', '""')
-        sql = """
-            SELECT n.id, n.label, n.type, n.project_uuid, n.file_hash
-            FROM nodes_fts f
-            JOIN nodes n ON n.id = f.rowid
-            WHERE nodes_fts MATCH ? AND n.type IN ('class', 'function', 'method')
-            ORDER BY CASE n.type WHEN 'class' THEN 1 WHEN 'function' THEN 2 WHEN 'method' THEN 3 ELSE 4 END, n.id
-        """
-        params: list[Any] = [f'label : "{safe_query}"']
-        if project_uuid:
-            sql += " AND n.project_uuid = ?"
-            params.append(project_uuid)
-        sql += " LIMIT ?"
-        params.append(limit)
-        return self._conn_mgr.execute_raw_read(sql, tuple(params))
+    def search_symbols(self, query: str, project_uuid: Optional[str] = None, limit: int = 20) -> list[dict]:
+        """Searches for indexed classes, methods, and functions using FTS5 + LIKE fallback."""
+        if not query or not isinstance(query, str):
+            return []
+        cleaned = query.strip()
+        if not cleaned or limit <= 0:
+            return []
+
+        q_lower = cleaned.lower()
+        base_filter = (
+            "n.status = 'ACTIVE' "
+            "AND n.valid_to_commit IS NULL "
+            "AND (n.node_type IN ('CLASS', 'FUNCTION', 'METHOD') "
+            "OR LOWER(n.type) IN ('class', 'function', 'method'))"
+        )
+        type_order = (
+            "CASE UPPER(COALESCE(NULLIF(n.node_type, ''), n.type)) "
+            "WHEN 'CLASS' THEN 1 WHEN 'FUNCTION' THEN 2 WHEN 'METHOD' THEN 3 ELSE 4 END, n.id"
+        )
+        fetch_limit = max(int(limit) * 3, 100)
+
+        merged: dict[int, dict] = {}
+
+        # Step 1: FTS5 label query (safe tokenized literals)
+        tokens = re.findall(r"\w+", cleaned, flags=re.UNICODE)
+        if tokens:
+            escaped_tokens = ['"' + t.replace('"', '""') + '"' for t in tokens]
+            if len(escaped_tokens) == 1:
+                match_expr = f"label : {escaped_tokens[0]}"
+            else:
+                match_expr = "label : (" + " AND ".join(escaped_tokens) + ")"
+
+            fts_sql = (
+                "SELECT n.id, n.label, n.type, n.node_type, n.project_uuid, n.file_hash, n.summary "
+                "FROM nodes_fts f "
+                "JOIN nodes n ON n.id = f.rowid "
+                f"WHERE nodes_fts MATCH ? AND {base_filter}"
+            )
+            fts_params: list[Any] = [match_expr]
+            if project_uuid:
+                fts_sql += " AND n.project_uuid = ?"
+                fts_params.append(project_uuid)
+            fts_sql += f" ORDER BY {type_order} LIMIT ?"
+            fts_params.append(fetch_limit)
+
+            try:
+                fts_rows = self._conn_mgr.execute_raw_read(fts_sql, tuple(fts_params))
+            except sqlite3.OperationalError:
+                fts_rows = []
+
+            for r in fts_rows:
+                merged[r["id"]] = r
+
+        # Step 2: Parameterized LIKE fallback for camelCase, qualified names, and substrings
+        if len(merged) < fetch_limit:
+            escaped_like = (
+                q_lower.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            like_pattern = f"%{escaped_like}%"
+            like_sql = (
+                "SELECT n.id, n.label, n.type, n.node_type, n.project_uuid, n.file_hash, n.summary "
+                "FROM nodes n "
+                f"WHERE {base_filter} "
+                "AND LOWER(n.label) LIKE ? ESCAPE '\\'"
+            )
+            like_params: list[Any] = [like_pattern]
+            if project_uuid:
+                like_sql += " AND n.project_uuid = ?"
+                like_params.append(project_uuid)
+            like_sql += f" ORDER BY {type_order} LIMIT ?"
+            like_params.append(fetch_limit)
+
+            like_rows = self._conn_mgr.execute_raw_read(like_sql, tuple(like_params))
+            for r in like_rows:
+                merged.setdefault(r["id"], r)
+
+        if not merged:
+            return []
+
+        type_rank = {"CLASS": 1, "FUNCTION": 2, "METHOD": 3}
+
+        def _priority_key(row: dict) -> tuple[int, int, int, int]:
+            label = str(row.get("label") or "")
+            label_l = label.lower()
+            sym_name = label_l.rsplit("::", 1)[-1]
+            short_name = sym_name.rsplit(".", 1)[-1]
+
+            if label_l == q_lower or sym_name == q_lower or short_name == q_lower:
+                tier = 0
+            elif sym_name.startswith(q_lower) or short_name.startswith(q_lower):
+                tier = 1
+            elif q_lower in sym_name:
+                tier = 2
+            else:
+                tier = 3
+
+            nt = str(row.get("node_type") or row.get("type") or "").upper()
+            return (tier, type_rank.get(nt, 4), len(label), int(row["id"]))
+
+        ordered = sorted(merged.values(), key=_priority_key)
+        return ordered[:limit]
 
     def get_callers(self, symbol_id: int) -> list[dict]:
-        """Returns all nodes that call the specified symbol."""
+        """Returns all active nodes that call the specified symbol (relation_type='calls')."""
         sql = """
-            SELECT n.id, n.label, n.type, n.project_uuid
+            SELECT n.id, n.label, n.type, n.node_type, n.project_uuid, e.relation_type
             FROM edges e
             JOIN nodes n ON e.source_id = n.id
-            WHERE e.target_id = ? AND e.relation_type = 'calls'
+            WHERE e.target_id = ?
+              AND e.relation_type = 'calls'
+              AND e.valid_to_commit IS NULL
+              AND n.status = 'ACTIVE'
+              AND n.valid_to_commit IS NULL
+            ORDER BY n.id
         """
         return self._conn_mgr.execute_raw_read(sql, (symbol_id,))
 

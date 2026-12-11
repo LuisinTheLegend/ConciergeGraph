@@ -149,6 +149,7 @@ class HybridSearchEngine:
             logger.warning("Strict Scoping returned 0 projects — empty search.")
             return []
 
+        scoped_set = set(scoped_uuids)
         logger.debug("Strict Scoping: %d projects in scope.", len(scoped_uuids))
 
         # --- STEP 2: QUERY EMBEDDING ---
@@ -164,6 +165,7 @@ class HybridSearchEngine:
                 node_type,
                 top_k,
                 node_types=allowed_types or None,
+                scoped_uuids=scoped_uuids,
             )
 
         # --- STEP 3: VECTOR SEARCH ---
@@ -183,13 +185,14 @@ class HybridSearchEngine:
             if vr.node_id not in vector_scores or vr.score > vector_scores[vr.node_id]:
                 vector_scores[vr.node_id] = vr.score
 
-        # --- STEP 4: FTS5 SEARCH ---
+        # --- STEP 4: FTS5 SEARCH (symmetric with scoped_uuids) ---
         fts_results = self._store.fts_search(
             query=query,
-            project_uuid=project_uuid,
+            project_uuid=None,
             node_type=node_type,
             limit=self._config.fts_limit,
             node_types=allowed_types or None,
+            project_uuids=scoped_uuids,
         )
 
         logger.debug("FTS5 search returned %d candidates.", len(fts_results))
@@ -201,16 +204,31 @@ class HybridSearchEngine:
             if node_id is not None:
                 fts_scores[node_id] = fr.get("bm25_score", 0.0)
 
-        # --- STEP 5: MERGE — Combine candidates from both signals ---
+        # --- STEP 5: MERGE & DEFENSE-IN-DEPTH POST-FILTER ---
         all_node_ids = set(vector_scores.keys()) | set(fts_scores.keys())
 
         if not all_node_ids:
             logger.info("No candidates found in both signals.")
             return []
 
-        # Resolves node_types from SQLite to decouple filtering from Chroma metadata
         node_types_map: dict[int, str] = {}
-        if hasattr(self._store, "get_node_types_batch"):
+        if hasattr(self._store, "get_node_scope_metadata_batch"):
+            meta_map = self._store.get_node_scope_metadata_batch(all_node_ids)
+            all_node_ids = {
+                nid for nid in all_node_ids
+                if (meta := meta_map.get(nid)) is not None
+                and meta.get("status") == "ACTIVE"
+                and meta.get("project_uuid") in scoped_set
+            }
+            if not all_node_ids:
+                logger.info("No active in-scope candidates remained after defense-in-depth filter.")
+                return []
+            node_types_map = {
+                nid: meta_map[nid]["node_type"]
+                for nid in all_node_ids
+                if meta_map[nid].get("node_type") is not None
+            }
+        elif hasattr(self._store, "get_node_types_batch"):
             node_types_map = self._store.get_node_types_batch(all_node_ids)
 
         if allowed_types_set:
@@ -263,6 +281,7 @@ class HybridSearchEngine:
         node_type: Optional[str],
         top_k: int,
         node_types: Optional[list[str]] = None,
+        scoped_uuids: Optional[list[str]] = None,
     ) -> list[dict]:
         """Fallback: returns results from FTS5 only.
 
@@ -274,14 +293,25 @@ class HybridSearchEngine:
         allowed_types = _normalize_node_types(node_type=node_type, node_types=node_types)
         fts_results = self._store.fts_search(
             query=query,
-            project_uuid=project_uuid,
+            project_uuid=None if scoped_uuids is not None else project_uuid,
             node_type=node_type,
             limit=top_k,
             node_types=allowed_types or None,
+            project_uuids=scoped_uuids,
         )
 
         if not fts_results:
             return []
+
+        if scoped_uuids is not None:
+            scoped_set = set(scoped_uuids)
+            fts_results = [
+                fr for fr in fts_results
+                if fr.get("status", "ACTIVE") == "ACTIVE"
+                and fr.get("project_uuid") in scoped_set
+            ]
+            if not fts_results:
+                return []
 
         fts_node_types = {
             fr["id"]: fr["node_type"]

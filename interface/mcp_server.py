@@ -731,7 +731,7 @@ class GrafoConciergeServer:
 
             Args:
                 query: Text or symbol name to search.
-                project_uuid: UUID of the project (optional).
+                project_uuid: Project UUID or folder_name (optional).
 
             Returns:
                 Dictionary with list of symbols and details.
@@ -1375,11 +1375,25 @@ class GrafoConciergeServer:
                 node_types=node_types,
             )
 
-            # Enriches with node data for MCP response
+            # Enriches with node data for MCP response (defense-in-depth scope check)
+            allowed_uuids: Optional[set[str]] = None
+            if hasattr(self._gc, "project_index"):
+                allowed_uuids = set(
+                    self._gc.project_index.resolve_scoped_uuids(
+                        project_uuid,
+                        include_references=include_references,
+                        all_wings=all_wings,
+                    )
+                )
+
             enriched = []
             for item in results:
                 try:
                     node = self._gc.store.get_node(item["node_id"])
+                    if node.get("status") != "ACTIVE":
+                        continue
+                    if allowed_uuids is not None and node.get("project_uuid") not in allowed_uuids:
+                        continue
                     breakdown = item.get("score_breakdown", {})
                     enriched.append({
                         "node_id": item["node_id"],
@@ -1718,14 +1732,20 @@ class GrafoConciergeServer:
     @_mcp_handler("search_symbols")
     def _handle_search_symbols(self, query: str, project_uuid: Optional[str] = None) -> dict:
         """Handler for search_symbols."""
-        results = self._gc.store.fts_search(query, project_uuid=project_uuid)
+        resolved_uuid: Optional[str] = None
+        if project_uuid is not None and str(project_uuid).strip():
+            resolved_uuid = self._resolve_project_identifier(str(project_uuid).strip())
+            # Fail fast if a well-formed UUID does not exist in projects table
+            self._gc.store.get_project(resolved_uuid)
+
+        results = self._gc.store.search_symbols(query, project_uuid=resolved_uuid)
         formatted = [
             {
                 "id": r["id"],
                 "label": r["label"],
-                "node_type": r["node_type"],
+                "node_type": r.get("node_type") or str(r.get("type") or "").upper(),
                 "file_path": r.get("label", ""),
-                "summary": r.get("summary", ""),
+                "summary": r.get("summary") or "",
             }
             for r in results
         ]
@@ -1754,20 +1774,17 @@ class GrafoConciergeServer:
 
     @_mcp_handler("get_callers")
     def _handle_get_callers(self, symbol_id: int) -> dict:
-        """Handler for get_callers."""
-        edges = self._gc.store.get_edges_to(symbol_id)
-        callers = []
-        for edge in edges:
-            try:
-                source_node = self._gc.store.get_node(edge["source_id"])
-                callers.append({
-                    "id": source_node["id"],
-                    "label": source_node["label"],
-                    "node_type": source_node["node_type"],
-                    "relation_type": edge["relation_type"],
-                })
-            except Exception:
-                pass
+        """Handler for get_callers — strictly filters relation_type='calls' on active nodes."""
+        rows = self._gc.store.get_callers(symbol_id)
+        callers = [
+            {
+                "id": row["id"],
+                "label": row["label"],
+                "node_type": row.get("node_type") or str(row.get("type") or "").upper(),
+                "relation_type": row.get("relation_type", "calls"),
+            }
+            for row in rows
+        ]
         return {"success": True, "symbol_id": symbol_id, "callers": callers}
 
     # ===================================================================

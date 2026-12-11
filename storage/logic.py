@@ -420,6 +420,7 @@ class GraphLogic:
         node_type: Optional[str] = None,
         limit: int = 20,
         node_types: Optional[list[str]] = None,
+        project_uuids: Optional[list[str]] = None,
     ) -> list[dict]:
         """Text search via FTS5 with BM25 normalized to [0, 1].
 
@@ -451,7 +452,18 @@ class GraphLogic:
             WHERE nodes_fts MATCH ?
         """
         params_base: list[Any] = []
-        if project_uuid:
+        if project_uuids is not None:
+            effective_uuids = [u for u in dict.fromkeys(project_uuids) if u]
+            if not effective_uuids:
+                return []
+            if len(effective_uuids) == 1:
+                sql_base += " AND n.project_uuid = ?"
+                params_base.append(effective_uuids[0])
+            else:
+                placeholders = ", ".join("?" for _ in effective_uuids)
+                sql_base += f" AND n.project_uuid IN ({placeholders})"
+                params_base.extend(effective_uuids)
+        elif project_uuid:
             sql_base += " AND n.project_uuid = ?"
             params_base.append(project_uuid)
         allowed_types = _normalize_node_types(node_type=node_type, node_types=node_types)
