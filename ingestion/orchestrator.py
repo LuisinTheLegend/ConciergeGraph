@@ -140,7 +140,7 @@ def _pick_best_global_candidate(
     if not viable:
         return None
 
-    def _rank(cand: tuple[int, str, bool]) -> tuple[int, int, int, str, int]:
+    def _rank(cand: tuple[int, str, bool]) -> tuple[int, int, int, int, str]:
         nid, sf, is_noise = cand
         cand_dir = posixpath.dirname(sf)
         is_imported = sf in imported_files or (caller_lang == "go" and cand_dir in imported_dirs)
@@ -148,8 +148,8 @@ def _pick_best_global_candidate(
             1 if is_noise else 0,
             0 if cand_dir == caller_dir else 1,
             0 if is_imported else 1,
-            sf,
             nid,
+            sf,
         )
 
     return min(viable, key=_rank)[0]
