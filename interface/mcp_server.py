@@ -1159,6 +1159,33 @@ class GrafoConciergeServer:
                 owner_token=server._resolve_checkpoint_owner_token(),
             )
 
+    @staticmethod
+    def _is_syntactic_uuid(value: str) -> bool:
+        """Returns True iff value is a valid syntactic UUID string."""
+        if not isinstance(value, str):
+            return False
+        cleaned = value.strip()
+        if not cleaned:
+            return False
+        import uuid
+        try:
+            uuid.UUID(cleaned)
+            return True
+        except (ValueError, AttributeError, TypeError):
+            return False
+
+    @classmethod
+    def _derive_new_project_name(cls, project_identifier: str, path: str) -> str:
+        """Derives the project folder_name for auto-registration or dry_run.
+
+        Preserves an explicit non-UUID project_identifier so different project names
+        pointing to the same directory never collide with existing projects.
+        """
+        cleaned = (project_identifier or "").strip() if isinstance(project_identifier, str) else ""
+        if cleaned and not cls._is_syntactic_uuid(cleaned):
+            return cleaned
+        return os.path.basename(path.rstrip(r"\/")) or cleaned
+
     def _resolve_project_identifier(self, project_identifier: str) -> str:
         """Resolves project_identifier (UUID or folder_name) to project_uuid.
         
@@ -1289,20 +1316,38 @@ class GrafoConciergeServer:
         t0 = time.perf_counter()
 
         try:
+            from storage.store import ProjectNotFoundError
+
             # Resolve project: existing UUID/name → auto-register if not found (skipped on dry_run)
+            cleaned_identifier = (
+                project_identifier.strip() if isinstance(project_identifier, str) else ""
+            )
+            is_uuid_identifier = self._is_syntactic_uuid(cleaned_identifier)
             try:
-                project_uuid = self._resolve_project_identifier(project_identifier)
+                project_uuid = self._resolve_project_identifier(
+                    cleaned_identifier or project_identifier
+                )
                 project = self._gc.store.get_project(project_uuid)
-                project_name = project.get("folder_name", project_identifier)
-            except ValueError:
-                project_name = os.path.basename(path.rstrip(r"\/")) or project_identifier
-                if dry_run:
-                    project_uuid = None
+                project_name = project.get("folder_name", cleaned_identifier or project_identifier)
+            except (ValueError, ProjectNotFoundError, KeyError) as resolve_err:
+                if is_uuid_identifier:
+                    if dry_run:
+                        project_uuid = None
+                        project_name = self._derive_new_project_name(cleaned_identifier, path)
+                    else:
+                        raise ValueError(
+                            f"Project UUID '{cleaned_identifier}' not found. "
+                            "Provide a project name to auto-register or register it first."
+                        ) from resolve_err
                 else:
-                    project_uuid = self._gc.register_project(
-                        folder_name=project_name,
-                        summary=f"Project ingested from: {path}",
-                    )
+                    project_name = self._derive_new_project_name(cleaned_identifier, path)
+                    if dry_run:
+                        project_uuid = None
+                    else:
+                        project_uuid = self._gc.register_project(
+                            folder_name=project_name,
+                            summary=f"Project ingested from: {path}",
+                        )
 
             # Signals Idle-Lock for the Janitor only on real ingestion
             if not dry_run and self._janitor:

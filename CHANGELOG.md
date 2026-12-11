@@ -22,6 +22,9 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.
   - `concierge_store_fact` e `concierge_list_facts` aceitam `scope_type="project"` via *alias* transparente para `("user", folder_name)` sem migração de schema SQLite (`3.9.0`).
   - `concierge_commit` (`node_summaries`) aceita IDs numéricos com isolamento estrito por `project_uuid` e retorna `unmatched_keys`.
   - Unificada a resolução de versão em `core/version.py` (prioridade para `pyproject.toml` local com fallback `importlib.metadata` e parser compatível com Python 3.10+) e aplicada paridade `folder_name -> UUID` em todos os subcomandos `--project` da CLI.
+- **Fatia `4.2.1-E` — Preservação de `project_identifier` no Auto-Registro e Garbage Collection em Lote com `time_budget_seconds` (`interface/mcp_server.py`, `storage/store.py`, `storage/vector_store.py`, `ingestion/orchestrator.py`):**
+  - Corrigido `_handle_mine` (incluindo `dry_run=True`) para preservar `project_identifier` explícito não-UUID durante auto-registro sem colidir por `basename(path)`, e rejeitar UUIDs sintáticos inexistentes com erro explícito.
+  - Transformado `_step_garbage_collection` em deleção em lote (`SqliteStore.delete_nodes_batch` para nós/arestas/FTS5 + `delete_batch` no Vector Store em chunks de até 500) com respeito estrito a `time_budget_seconds` (`deadline`) e retomada limpa em `status="partial"`.
 
 ## [4.2.0] - 2026-12-03
 

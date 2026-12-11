@@ -533,11 +533,12 @@ class ChromaVectorStore(BaseVectorBackend):
         except Exception as e:
             logger.warning("Failed to delete embedding %s: %s", doc_id, e)
 
-    def delete_batch(self, doc_ids: list[str]) -> int:
+    def delete_batch(self, doc_ids: list[str], chunk_size: int = 500) -> int:
         """Removes multiple embeddings in batch.
 
         Args:
             doc_ids: List of doc_ids to remove.
+            chunk_size: Maximum number of IDs per ChromaDB delete call (clamped to <= 500).
 
         Returns:
             Number of processed IDs for removal.
@@ -548,16 +549,21 @@ class ChromaVectorStore(BaseVectorBackend):
         if not doc_ids:
             return 0
 
+        unique_ids = list(dict.fromkeys(doc_ids))
+        if not unique_ids:
+            return 0
+
+        effective_chunk = max(1, min(int(chunk_size), 500))
         deleted = 0
-        for i in range(0, len(doc_ids), self.BATCH_SIZE):
-            chunk = doc_ids[i:i + self.BATCH_SIZE]
+        for i in range(0, len(unique_ids), effective_chunk):
+            chunk = unique_ids[i:i + effective_chunk]
             try:
                 self._collection.delete(ids=chunk)
                 deleted += len(chunk)
             except Exception as e:
                 logger.error("Failed to delete batch of %d embeddings: %s", len(chunk), e)
 
-        logger.info("Batch delete finished: %d/%d removed.", deleted, len(doc_ids))
+        logger.info("Batch delete finished: %d/%d removed.", deleted, len(unique_ids))
         return deleted
 
     # ===================================================================

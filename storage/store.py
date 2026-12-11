@@ -309,6 +309,22 @@ class SqliteStore:
                 mapping[r["id"]] = r["node_type"]
         return mapping
 
+    def get_node_labels_batch(self, node_ids: list[int] | set[int]) -> dict[int, str]:
+        """Returns a mapping of node_id -> label for the given IDs."""
+        if not node_ids:
+            return {}
+        id_list = list(dict.fromkeys(int(nid) for nid in node_ids))
+        mapping: dict[int, str] = {}
+        for i in range(0, len(id_list), 500):
+            chunk = id_list[i:i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = f"SELECT id, label FROM nodes WHERE id IN ({placeholders})"
+            with self._conn_mgr.read() as conn:
+                rows = conn.execute(sql, tuple(chunk)).fetchall()
+            for r in rows:
+                mapping[int(r["id"])] = str(r["label"] or "")
+        return mapping
+
     def get_node_scope_metadata_batch(self, node_ids: list[int] | set[int]) -> dict[int, dict]:
         """Returns a mapping of node_id -> {project_uuid, status, node_type} for active/scope checks."""
         if not node_ids:
@@ -555,6 +571,33 @@ class SqliteStore:
         def _do(conn, nid):
             conn.execute("DELETE FROM nodes WHERE id = ?", (nid,))
         self._conn_mgr.write(_do, node_id)
+
+    def delete_nodes_batch(
+        self,
+        node_ids: list[int] | set[int],
+        chunk_size: int = 500,
+    ) -> int:
+        """Removes multiple nodes, their incident edges, and FTS5 entries in chunked transactions."""
+        if not node_ids:
+            return 0
+        unique_ids = list(dict.fromkeys(int(nid) for nid in node_ids))
+        if not unique_ids:
+            return 0
+        effective_chunk = max(1, min(int(chunk_size), 500))
+        total_deleted = 0
+
+        def _do_chunk(conn: sqlite3.Connection, chunk: list[int]) -> int:
+            placeholders = ",".join("?" for _ in chunk)
+            params = tuple(chunk)
+            conn.execute(f"DELETE FROM edges WHERE source_id IN ({placeholders})", params)
+            conn.execute(f"DELETE FROM edges WHERE target_id IN ({placeholders})", params)
+            cur = conn.execute(f"DELETE FROM nodes WHERE id IN ({placeholders})", params)
+            return max(0, int(cur.rowcount))
+
+        for i in range(0, len(unique_ids), effective_chunk):
+            chunk = unique_ids[i:i + effective_chunk]
+            total_deleted += self._conn_mgr.write(_do_chunk, chunk)
+        return total_deleted
 
     def find_node_by_hash(self, project_uuid: str, file_hash: str) -> Optional[dict]:
         """Searches node by SHA256 hash (delta update check in concierge_mine)."""

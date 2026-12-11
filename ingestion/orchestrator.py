@@ -257,6 +257,8 @@ class IngestionManager:
     Each step is isolated and resilient (Semantic Fallback).
     """
 
+    GC_BATCH_SIZE: int = 500
+
     def __init__(
         self,
         sqlite_store: SqliteStore,
@@ -329,8 +331,28 @@ class IngestionManager:
 
         lightweight_mode = os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").strip().lower() == "true"
 
+        # --- GARBAGE COLLECTION (batched & deadline-aware, before new parsing/embedding) ---
+        if crawl_report.deleted_node_ids:
+            logger.info("[2/8] GC — Removing %d orphan nodes...", len(crawl_report.deleted_node_ids))
+            gc_incomplete = self._step_garbage_collection(
+                crawl_report.deleted_node_ids,
+                project_uuid,
+                result,
+                deadline=deadline,
+            )
+            if gc_incomplete:
+                result.files_processed = 0
+                elapsed = time.perf_counter() - t0
+                logger.info(
+                    "MINE PAUSED (partial GC) in %.2fs: %d orphan files cleaned.",
+                    elapsed,
+                    result.files_deleted,
+                )
+                return result
+            logger.info("[2/8] GC completed: %d orphan files cleaned.", result.files_deleted)
+
         # --- REPAIR: repair any missing vectors before noop short-circuit ---
-        if not lightweight_mode:
+        if not lightweight_mode and (deadline is None or time.perf_counter() < deadline):
             self.repair_missing_vectors(
                 project_uuid,
                 result,
@@ -338,8 +360,8 @@ class IngestionManager:
                 batch_size=embed_batch_size,
             )
 
-        # --- Short-circuit: nothing new and nothing deleted ---
-        if not crawl_report.new_files and not crawl_report.deleted_node_ids:
+        # --- Short-circuit: nothing new to parse/store ---
+        if not crawl_report.new_files:
             elapsed = time.perf_counter() - t0
             if result.status == "partial":
                 logger.info(
@@ -489,15 +511,6 @@ class IngestionManager:
                 )
             elif step5_had_failures:
                 logger.info("Skipping immediate vector repair in this cycle because Step 5 experienced embedding failures.")
-
-        # --- STEP 7: GARBAGE COLLECTION ---
-        if crawl_report.deleted_node_ids:
-            logger.info("[7/8] GC — Removing %d orphan nodes...", len(crawl_report.deleted_node_ids))
-            deleted = self._step_garbage_collection(crawl_report.deleted_node_ids, project_uuid, result)
-            result.files_deleted = deleted
-            logger.info("[7/8] GC completed: %d nodes removed.", deleted)
-        else:
-            logger.info("[7/8] GC — No orphan nodes detected.")
 
         # --- Tag consolidation ---
         result.tags_applied = self._consolidate_tags(chunks)
@@ -1462,40 +1475,109 @@ class IngestionManager:
         deleted_node_ids: list[int],
         project_uuid: str,
         result: IngestionResult,
-    ) -> int:
-        """Step 7: Garbage Collection — removes orphaned nodes and vectors."""
-        removed = 0
+        deadline: Optional[float] = None,
+        batch_size: Optional[int] = None,
+    ) -> bool:
+        """Step 7: Batched, deadline-aware Garbage Collection for orphan nodes and vectors.
 
-        for node_id in deleted_node_ids:
+        Returns:
+            True if GC paused early due to deadline expiration (status='partial'),
+            False when all orphan batches finished.
+        """
+        unique_ids = list(dict.fromkeys(int(nid) for nid in deleted_node_ids))
+        if not unique_ids:
+            return False
+
+        # Resolve node labels to group orphan nodes by source file for accurate resume
+        labels_by_id: dict[int, str] = {}
+        get_labels_batch = getattr(self._store, "get_node_labels_batch", None)
+        if callable(get_labels_batch):
             try:
-                # Remove from SQLite
-                self._store.delete_node(node_id)
-
-                # Remove from vector backend
-                doc_id = f"node_{node_id}"
-                try:
-                    self._vector.delete(doc_id)
-                except Exception as ve:
-                    logger.debug("GC: vector %s not found (ok): %s", doc_id, ve)
-
-                removed += 1
+                labels_by_id = get_labels_batch(unique_ids)
             except Exception as e:
-                error_msg = f"GC failed for node_id={node_id}: {e}"
+                logger.debug("GC label lookup fallback: %s", e)
+        elif hasattr(self._store, "get_nodes_by_ids"):
+            try:
+                for node in self._store.get_nodes_by_ids(unique_ids):
+                    labels_by_id[int(node["id"])] = str(node.get("label") or "")
+            except Exception as e:
+                logger.debug("GC get_nodes_by_ids fallback: %s", e)
+
+        file_groups: dict[str, list[int]] = {}
+        for nid in unique_ids:
+            label = labels_by_id.get(nid, "")
+            file_key = label.split("::", 1)[0] if label else f"__node_{nid}"
+            file_groups.setdefault(file_key, []).append(nid)
+
+        effective_batch_size = max(1, min(int(batch_size or self.GC_BATCH_SIZE), 500))
+        batches: list[tuple[list[str], list[int]]] = []
+        cur_files: list[str] = []
+        cur_ids: list[int] = []
+
+        for file_key in sorted(file_groups.keys()):
+            group_ids = file_groups[file_key]
+            if cur_ids and len(cur_ids) + len(group_ids) > effective_batch_size:
+                batches.append((cur_files, cur_ids))
+                cur_files = []
+                cur_ids = []
+            cur_files.append(file_key)
+            cur_ids.extend(group_ids)
+
+        if cur_ids:
+            batches.append((cur_files, cur_ids))
+
+        delete_nodes_batch_fn = getattr(self._store, "delete_nodes_batch", None)
+        delete_vec_batch_fn = getattr(self._vector, "delete_batch", None)
+        vector_available = bool(getattr(self._vector, "_available", True))
+        files_cleaned = 0
+
+        for batch_idx, (batch_files, batch_ids) in enumerate(batches):
+            if batch_idx > 0 and deadline is not None and time.perf_counter() >= deadline:
+                remaining_files = sum(len(bf) for bf, _ in batches[batch_idx:])
+                remaining_nodes = sum(len(bi) for _, bi in batches[batch_idx:])
+                result.status = "partial"
+                result.resume_hint = (
+                    f"Time budget reached during garbage collection "
+                    f"({files_cleaned} files cleaned, {remaining_files} files / "
+                    f"{remaining_nodes} orphan nodes pending). Call concierge_mine again to resume."
+                )
+                logger.info(
+                    "GC paused by time budget: %d files cleaned, %d files (%d nodes) pending.",
+                    files_cleaned,
+                    remaining_files,
+                    remaining_nodes,
+                )
+                return True
+
+            try:
+                if callable(delete_nodes_batch_fn):
+                    delete_nodes_batch_fn(batch_ids)
+                else:
+                    for nid in batch_ids:
+                        self._store.delete_node(nid)
+
+                if vector_available:
+                    doc_ids = [f"node_{nid}" for nid in batch_ids]
+                    if callable(delete_vec_batch_fn):
+                        try:
+                            delete_vec_batch_fn(doc_ids)
+                        except Exception as ve:
+                            logger.debug("GC: vector batch delete warning (ok): %s", ve)
+                    else:
+                        for doc_id in doc_ids:
+                            try:
+                                self._vector.delete(doc_id)
+                            except Exception as ve:
+                                logger.debug("GC: vector %s not found (ok): %s", doc_id, ve)
+
+                files_cleaned += len(batch_files)
+                result.files_deleted += len(batch_files)
+            except Exception as e:
+                error_msg = f"GC batch failed ({len(batch_files)} files, {len(batch_ids)} nodes): {e}"
                 logger.error(error_msg)
                 result.errors.append(error_msg)
 
-        # Reconciliation Loop: verifies SQLite ↔ Vector synchronization
-        try:
-            existing_nodes = self._store.get_nodes_by_project(project_uuid)
-            valid_node_ids = {n["id"] for n in existing_nodes if n.get("type") not in ("directory", "cluster", "project")}
-            orphans = self._vector.verify_sync(valid_node_ids)
-            if orphans:
-                removed_count = self._vector.delete_batch(orphans)
-                logger.warning("Reconciliation: %d orphan vectors removed post-GC.", removed_count)
-        except Exception as e:
-            logger.warning("Reconciliation loop failed (non-fatal): %s", e)
-
-        return removed
+        return False
 
     def repair_missing_vectors(
         self,
