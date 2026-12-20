@@ -44,6 +44,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from core.config import ConciergeConfig, DEFAULT_CONFIG
 from storage import SqliteStore, ChromaVectorStore, EmbeddingManager
 from ingestion.crawler import ProjectCrawler, CrawlReport, CrawlResult, FileCategory
 from ingestion.parser import FileParser, ParsedChunk
@@ -267,12 +268,14 @@ class IngestionManager:
         summarizer: Optional[ZoomSummarizer] = None,
         crawler: Optional[ProjectCrawler] = None,
         parser: Optional[FileParser] = None,
+        config: Optional[ConciergeConfig] = None,
     ) -> None:
         self._store = sqlite_store
         self._vector = vector_store
         self._embedder = embedding_manager
         self._summarizer = summarizer
-        self._crawler = crawler or ProjectCrawler(sqlite_store)
+        self._config = config or DEFAULT_CONFIG
+        self._crawler = crawler or ProjectCrawler(sqlite_store, config=self._config)
         self._parser = parser or FileParser()
 
         logger.info(

@@ -34,7 +34,7 @@ import logging
 import re
 import uuid as uuid_lib
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from core.config import ConciergeConfig, DEFAULT_CONFIG
 from core.project_index import ProjectIndex
@@ -42,7 +42,8 @@ from core.hybrid_search import HybridSearchEngine
 from core.memory_extractor import SemanticExtractor
 from storage.store import NodeNotFoundError, SqliteStore
 from storage.vector_store import ChromaVectorStore, EmbeddingManager
-from ingestion.orchestrator import IngestionManager
+if TYPE_CHECKING:
+    from ingestion.orchestrator import IngestionManager
 
 logger = logging.getLogger("grafo-concierge.middleware")
 
@@ -346,7 +347,11 @@ class GrafoConcierge:
     ) -> None:
         self._store = sqlite_store
         self._vector = vector_store
-        self._embedder = embedding_manager
+        self._embedder = (
+            embedding_manager
+            if embedding_manager is not None
+            else EmbeddingManager(model_name=config.embedding_model)
+        )
         self._ingestion = ingestion_manager
         self._config = config
 
@@ -355,7 +360,7 @@ class GrafoConcierge:
         self._search_engine = HybridSearchEngine(
             sqlite_store=sqlite_store,
             vector_store=vector_store,
-            embedding_manager=embedding_manager,
+            embedding_manager=self._embedder,
             project_index=self._project_index,
             config=config,
         )

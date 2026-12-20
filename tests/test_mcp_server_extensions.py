@@ -20,60 +20,14 @@ import sys
 import importlib
 import tempfile
 import json
+import types
 
-
-# ── Importação cirúrgica: carrega módulos diretamente sem acionar
-#    os __init__.py dos pacotes (que puxam dependências pesadas). ──
+from core.checkpointer import AgnosticCheckpointer
+from core.database import ConciergeDatabaseManager
+from core.graph_rag import GraphRAGEngine
 
 _project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-# 1) interface.queue_writer
-_qw_spec = importlib.util.spec_from_file_location(
-    "interface.queue_writer",
-    os.path.join(_project_root, "interface", "queue_writer.py"),
-)
-_qw_mod = importlib.util.module_from_spec(_qw_spec)
-sys.modules["interface.queue_writer"] = _qw_mod
-_qw_spec.loader.exec_module(_qw_mod)
-if "interface" not in sys.modules:
-    import interface
-setattr(sys.modules["interface"], "queue_writer", _qw_mod)
-SerializedWriteQueue = _qw_mod.SerializedWriteQueue
-
-# 2) core.database
-_db_spec = importlib.util.spec_from_file_location(
-    "core.database",
-    os.path.join(_project_root, "core", "database.py"),
-)
-_db_mod = importlib.util.module_from_spec(_db_spec)
-sys.modules["core.database"] = _db_mod
-_db_spec.loader.exec_module(_db_mod)
-ConciergeDatabaseManager = _db_mod.ConciergeDatabaseManager
-
-# 3) core.checkpointer
-_cp_spec = importlib.util.spec_from_file_location(
-    "core.checkpointer",
-    os.path.join(_project_root, "core", "checkpointer.py"),
-)
-_cp_mod = importlib.util.module_from_spec(_cp_spec)
-sys.modules["core.checkpointer"] = _cp_mod
-_cp_spec.loader.exec_module(_cp_mod)
-AgnosticCheckpointer = _cp_mod.AgnosticCheckpointer
-
-# 4) core.graph_rag
-_gr_spec = importlib.util.spec_from_file_location(
-    "core.graph_rag",
-    os.path.join(_project_root, "core", "graph_rag.py"),
-)
-_gr_mod = importlib.util.module_from_spec(_gr_spec)
-sys.modules["core.graph_rag"] = _gr_mod
-_gr_spec.loader.exec_module(_gr_mod)
-GraphRAGEngine = _gr_mod.GraphRAGEngine
-
-# 5) interface.mcp_server (carrega apenas o módulo, sem bootstrap do FastMCP)
-#    Precisamos mockar as dependências pesadas antes de importar
 _mcp_server_path = os.path.join(_project_root, "interface", "mcp_server.py")
-import types
 mcp_server = None
 
 
@@ -128,8 +82,6 @@ class TestMCPServerExtensions(unittest.TestCase):
         if "interface" not in sys.modules:
             import interface
         _ms_spec.loader.exec_module(_ms_mod)
-        if "interface.queue_writer" in sys.modules:
-            setattr(sys.modules["interface"], "queue_writer", sys.modules["interface.queue_writer"])
         setattr(sys.modules["interface"], "mcp_server", _ms_mod)
         mcp_server = _ms_mod
 
@@ -147,8 +99,6 @@ class TestMCPServerExtensions(unittest.TestCase):
                 setattr(sys.modules["interface"], "mcp_server", sys.modules["interface.mcp_server"])
             elif hasattr(sys.modules["interface"], "mcp_server"):
                 delattr(sys.modules["interface"], "mcp_server")
-            if "interface.queue_writer" in sys.modules:
-                setattr(sys.modules["interface"], "queue_writer", sys.modules["interface.queue_writer"])
         mcp_server = sys.modules.get("interface.mcp_server")
     def setUp(self):
         self.db_fd, self.db_path = tempfile.mkstemp(suffix=".db")
@@ -161,10 +111,8 @@ class TestMCPServerExtensions(unittest.TestCase):
         SchemaManager(conn).apply_full_schema()
         conn.close()
 
-        # Inicializa a infraestrutura de dados da nossa trilha de sobrevivência
-        self.write_queue = SerializedWriteQueue(self.db_path)
-        self.write_queue.start()
-        self.db_manager = ConciergeDatabaseManager(self.db_path, self.write_queue)
+        # Inicializa a infraestrutura canônica de dados via ConciergeDatabaseManager
+        self.db_manager = ConciergeDatabaseManager(self.db_path)
 
         self.project_uuid = "proj-mcp-ext"
         self.db_manager.write_query(
@@ -184,8 +132,7 @@ class TestMCPServerExtensions(unittest.TestCase):
         mcp_server.db_manager = self._orig_db
         mcp_server.checkpointer = self._orig_cp
         mcp_server.graph_rag = self._orig_gr
-        self.write_queue.queue.put(None)
-        self.write_queue.join(timeout=10)
+        self.db_manager.close()
         try:
             os.unlink(self.db_path)
             for ext in ("-wal", "-shm"):

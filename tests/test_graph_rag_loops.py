@@ -14,7 +14,6 @@ import unittest
 import tempfile
 import os
 import sqlite3
-from interface.queue_writer import SerializedWriteQueue
 from core.database import ConciergeDatabaseManager
 from core.graph_rag import GraphRAGEngine
 from storage.schema import SchemaManager
@@ -30,9 +29,7 @@ class TestGraphRAGLoops(unittest.TestCase):
         SchemaManager(conn).apply_full_schema()
         conn.close()
 
-        self.write_queue = SerializedWriteQueue(self.db_path)
-        self.write_queue.start()
-        self.db_manager = ConciergeDatabaseManager(self.db_path, self.write_queue)
+        self.db_manager = ConciergeDatabaseManager(self.db_path)
         self.graph_rag = GraphRAGEngine(self.db_manager)
 
         self.project_uuid = "proj-test-loops"
@@ -42,8 +39,7 @@ class TestGraphRAGLoops(unittest.TestCase):
         )
 
     def tearDown(self):
-        self.write_queue.queue.put(None)
-        self.write_queue.join(timeout=10)
+        self.db_manager.close()
         try:
             os.unlink(self.db_path)
             for ext in ("-wal", "-shm"):

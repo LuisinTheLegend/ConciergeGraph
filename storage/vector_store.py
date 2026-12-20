@@ -109,9 +109,15 @@ class EmbeddingManager:
         self,
         tier: EmbeddingTier = EmbeddingTier.FLASH,
         openai_api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
     ) -> None:
         self._tier = tier
-        self._config = self.TIER_CONFIG[tier]
+        self._config = dict(self.TIER_CONFIG[tier])
+        resolved_model = (model_name or "").strip()
+        if not resolved_model and tier == EmbeddingTier.FLASH:
+            resolved_model = os.environ.get("GRAFO_EMBEDDING_MODEL", "").strip()
+        if resolved_model:
+            self._config["model_name"] = resolved_model
         self._dimensions = self._config["dimensions"]
         self._model: Any = None
         self._openai_key = openai_api_key
@@ -121,6 +127,11 @@ class EmbeddingManager:
             "EmbeddingManager initialized: tier=%s, model=%s, dims=%d",
             tier.value, self._config["model_name"], self._dimensions
         )
+
+    @property
+    def model_name(self) -> str:
+        """Active embedding model name."""
+        return self._config["model_name"]
 
     @property
     def dimensions(self) -> int:
@@ -167,6 +178,16 @@ class EmbeddingManager:
                             cache_exc,
                         )
                         self._model = SentenceTransformer(model_name)
+                    dim_fn = getattr(self._model, "get_embedding_dimension", None) or getattr(
+                        self._model, "get_sentence_embedding_dimension", None
+                    )
+                    if callable(dim_fn):
+                        try:
+                            dim = dim_fn()
+                            if isinstance(dim, int) and dim > 0:
+                                self._dimensions = dim
+                        except Exception:
+                            pass
                     logger.info("FLASH model loaded: %s", model_name)
                 except (ImportError, ModuleNotFoundError) as e:
                     raise EmbeddingError(

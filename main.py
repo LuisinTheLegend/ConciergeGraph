@@ -39,7 +39,10 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from core.config import ConciergeConfig
 
 # ---------------------------------------------------------------------------
 # 1. CONFIGURATION — Constants and environment variables
@@ -234,12 +237,16 @@ def decouple_stdin_from_fd0() -> bool:
         return False
 
 
-def bootstrap():
+def bootstrap(config: Optional["ConciergeConfig"] = None):
     """Initializes and returns all system components.
 
     Returns:
         Tuple containing (server, janitor, store) for use in the main loop and shutdown.
     """
+    from core.config import ConciergeConfig
+
+    active_config = config if config is not None else ConciergeConfig.from_env()
+
     # --- Ensures the data directory exists ---
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     os.makedirs(CHROMA_PATH, exist_ok=True)
@@ -247,11 +254,17 @@ def bootstrap():
     # ── STORAGE ──────────────────────────────────────────────────────
     logger.info("Initializing SqliteStore: %s", DB_PATH)
     from storage import SqliteStore
-    store = SqliteStore(DB_PATH)
+    store = SqliteStore(DB_PATH, config=active_config)
 
-    logger.info("Initializing EmbeddingManager: tier=FLASH")
+    logger.info(
+        "Initializing EmbeddingManager: tier=FLASH, model=%s",
+        active_config.embedding_model,
+    )
     from storage import EmbeddingManager, EmbeddingTier
-    embedder = EmbeddingManager(tier=EmbeddingTier.FLASH)
+    embedder = EmbeddingManager(
+        tier=EmbeddingTier.FLASH,
+        model_name=active_config.embedding_model,
+    )
 
     vector_backend = os.environ.get("GRAFO_VECTOR_BACKEND", "chroma").lower()
     if vector_backend == "qdrant":
@@ -288,6 +301,7 @@ def bootstrap():
     summarizer = ZoomSummarizer(
         llm_adapter=llm_adapter,
         sqlite_store=store,
+        config=active_config,
     )
 
     logger.info("Initializing IngestionManager")
@@ -297,6 +311,7 @@ def bootstrap():
         vector_store=vector_store,
         embedding_manager=embedder,
         summarizer=summarizer,
+        config=active_config,
     )
 
     # ── SERVICES ─────────────────────────────────────────────────────
@@ -316,6 +331,7 @@ def bootstrap():
         vector_store=vector_store,
         embedding_manager=embedder,
         ingestion_manager=ingestion_manager,
+        config=active_config,
         llm_adapter=llm_adapter,
     )
 
@@ -422,7 +438,10 @@ def main(argv: Optional[list[str]] = None) -> None:
     logger.info("=" * 60)
     logger.info("  DB:       %s", DB_PATH)
     logger.info("  ChromaDB: %s (%s)", CHROMA_PATH, CHROMA_COLLECTION)
-    logger.info("  Embedding: %s", EMBEDDING_MODEL)
+    logger.info(
+        "  Embedding: %s",
+        os.environ.get("GRAFO_EMBEDDING_MODEL", "").strip() or EMBEDDING_MODEL or "all-MiniLM-L6-v2",
+    )
     logger.info("  LLM:      %s (provider=%s, enabled=%s)", llm_model, llm_provider, llm_enabled)
     logger.info("  Governance: default=%s", governance_default)
     logger.info("  Lightweight: %s", lightweight_active)

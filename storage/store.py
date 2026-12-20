@@ -109,6 +109,11 @@ class SqliteStore:
         finally:
             conn.close()
 
+    @property
+    def connection_manager(self) -> ConnectionManager:
+        """Returns the backing canonical ConnectionManager."""
+        return self._conn_mgr
+
     def close(self) -> None:
         """Shuts down the write queue and read connections."""
         self._conn_mgr.close()

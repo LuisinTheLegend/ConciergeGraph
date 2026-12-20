@@ -187,13 +187,31 @@ class GrafoConciergeServer:
         self._governor = governor
 
         if db_manager is None:
+            from core.database import ConciergeDatabaseManager
+            from storage.connection import ConnectionManager
+
             resolved_db_path = None
-            if hasattr(self._gc, "_store") and hasattr(self._gc._store, "_conn_mgr"):
-                resolved_db_path = str(self._gc._store._conn_mgr._db_path)
+            shared_conn_mgr = None
+            store_obj = getattr(self._gc, "_store", None)
+            if store_obj is not None:
+                candidate = getattr(store_obj, "connection_manager", None)
+                if not isinstance(candidate, ConnectionManager):
+                    candidate = getattr(store_obj, "_conn_mgr", None)
+                if isinstance(candidate, ConnectionManager):
+                    shared_conn_mgr = candidate
+                    resolved_db_path = str(candidate._db_path)
+                elif candidate is not None:
+                    raw_path = getattr(candidate, "_db_path", None)
+                    if isinstance(raw_path, (str, os.PathLike)):
+                        resolved_db_path = str(raw_path)
             if not resolved_db_path:
                 resolved_db_path = os.environ.get("GRAFO_DB_PATH", "data/concierge.db")
-            from core.database import ConciergeDatabaseManager
-            db_manager = ConciergeDatabaseManager(resolved_db_path)
+            db_manager = ConciergeDatabaseManager(
+                resolved_db_path,
+                connection_manager=shared_conn_mgr,
+            )
+
+        self._db_manager = db_manager
 
         if checkpointer is None and db_manager is not None:
             from core.checkpointer import AgnosticCheckpointer

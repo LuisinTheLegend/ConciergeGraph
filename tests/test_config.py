@@ -88,13 +88,13 @@ class TestConciergeConfigDefaults(unittest.TestCase):
         self.assertIn(".md", self.config.supported_extensions)
         self.assertIn(".json", self.config.supported_extensions)
 
-        self.assertEqual(self.config.max_file_size_bytes, 1_048_576)  # 1MB
+        self.assertEqual(self.config.max_file_size_bytes, 10_485_760)  # 10MB
 
     def test_section_7_summarization_tokens(self):
         """Valida orçamentos de tokens por nível de Zoom Gear (L0, L1, L2)."""
-        self.assertEqual(self.config.max_l0_tokens, 150)
-        self.assertEqual(self.config.max_l1_tokens, 300)
-        self.assertEqual(self.config.max_l2_tokens, 300)
+        self.assertEqual(self.config.max_l0_tokens, 1000)
+        self.assertEqual(self.config.max_l1_tokens, 1500)
+        self.assertEqual(self.config.max_l2_tokens, 1500)
         self.assertEqual(self.config.l2_relevance_threshold, 0.15)
 
     def test_section_8_mcp_runtime(self):

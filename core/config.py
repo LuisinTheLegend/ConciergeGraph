@@ -22,8 +22,9 @@ Sections:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 
 @dataclass(frozen=True)
@@ -97,15 +98,15 @@ class ConciergeConfig:
         ".json", ".xml", ".html", ".css", ".scss", ".sql",
     )
 
-    # Maximum file size for ingestion (in bytes). Default: 1MB.
-    max_file_size_bytes: int = 1_048_576
+    # Maximum file size for ingestion (in bytes). Default: 10MB.
+    max_file_size_bytes: int = 10 * 1024 * 1024
 
     # =================================================================
     # 7. SUMMARIZATION — Tokens per level (Zoom Gear)
     # =================================================================
-    max_l0_tokens: int = 150   # Individual chunk
-    max_l1_tokens: int = 300   # Cluster / Folder
-    max_l2_tokens: int = 300   # Project Compass
+    max_l0_tokens: int = 1000  # Individual chunk
+    max_l1_tokens: int = 1500  # Cluster / Folder
+    max_l2_tokens: int = 1500  # Project Compass
     l2_relevance_threshold: float = 0.15  # Selective Amnesia
 
     # =================================================================
@@ -142,11 +143,18 @@ class ConciergeConfig:
             math.log(2) / self.recency_half_life_days
         )
 
-        import os
         if not self.lightweight_mode:
             env_val = os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").lower() == "true"
             if env_val:
                 object.__setattr__(self, "lightweight_mode", True)
+
+        if not self.embedding_model or not str(self.embedding_model).strip():
+            env_embed = os.environ.get("GRAFO_EMBEDDING_MODEL", "").strip()
+            object.__setattr__(self, "embedding_model", env_embed or "all-MiniLM-L6-v2")
+        elif self.embedding_model == "all-MiniLM-L6-v2":
+            env_embed = os.environ.get("GRAFO_EMBEDDING_MODEL", "").strip()
+            if env_embed:
+                object.__setattr__(self, "embedding_model", env_embed)
 
         if self.api_key is None:
             env_key = os.environ.get("GRAFO_API_KEY")
@@ -158,6 +166,18 @@ class ConciergeConfig:
             origins = tuple(o.strip() for o in env_cors.split(",") if o.strip())
             if origins:
                 object.__setattr__(self, "cors_origins", origins)
+
+    @classmethod
+    def from_env(cls, **overrides: Any) -> "ConciergeConfig":
+        """Builds a ConciergeConfig resolving supported environment variables.
+
+        Explicit keyword overrides take precedence over environment values.
+        """
+        raw_model = overrides.get("embedding_model")
+        if raw_model is None or not str(raw_model).strip():
+            env_model = os.environ.get("GRAFO_EMBEDDING_MODEL", "").strip()
+            overrides["embedding_model"] = env_model or "all-MiniLM-L6-v2"
+        return cls(**overrides)
 
 
 

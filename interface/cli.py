@@ -34,7 +34,10 @@ import os
 import sys
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from core.config import ConciergeConfig
 
 logger = logging.getLogger("grafo-concierge.cli")
 
@@ -50,7 +53,7 @@ def _get_version() -> str:
 # Bootstrap — Initializes the GrafoConcierge for CLI use
 # ---------------------------------------------------------------------------
 
-def _bootstrap_concierge():
+def _bootstrap_concierge(config: Optional["ConciergeConfig"] = None):
     """Initializes the Central Facade for CLI usage.
 
     Uses the same environment variables as main.py.
@@ -59,10 +62,13 @@ def _bootstrap_concierge():
     from dotenv import load_dotenv
     load_dotenv()
 
+    from core.config import ConciergeConfig
     from storage import SqliteStore, EmbeddingManager, EmbeddingTier, ChromaVectorStore
     from ingestion import IngestionManager, ZoomSummarizer
     from ingestion.summarizer import LLMAdapter
     from core.middleware import GrafoConcierge
+
+    active_config = config if config is not None else ConciergeConfig.from_env()
 
     # Dynamic anchor: interface/ → project root
     _project_root = Path(__file__).parent.parent.resolve()
@@ -85,8 +91,11 @@ def _bootstrap_concierge():
     os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
     os.makedirs(chroma_path, exist_ok=True)
 
-    store = SqliteStore(db_path)
-    embedder = EmbeddingManager(tier=EmbeddingTier.FLASH)
+    store = SqliteStore(db_path, config=active_config)
+    embedder = EmbeddingManager(
+        tier=EmbeddingTier.FLASH,
+        model_name=active_config.embedding_model,
+    )
 
     vector_backend = os.environ.get("GRAFO_VECTOR_BACKEND", "chroma").lower()
     if vector_backend == "qdrant":
@@ -112,13 +121,18 @@ def _bootstrap_concierge():
         base_url=llm_base_url or None,
         provider=llm_provider or None,
     )
-    summarizer = ZoomSummarizer(llm_adapter=llm_adapter, sqlite_store=store)
+    summarizer = ZoomSummarizer(
+        llm_adapter=llm_adapter,
+        sqlite_store=store,
+        config=active_config,
+    )
 
     ingestion_manager = IngestionManager(
         sqlite_store=store,
         vector_store=vector_store,
         embedding_manager=embedder,
         summarizer=summarizer,
+        config=active_config,
     )
 
     gc = GrafoConcierge(
@@ -126,6 +140,7 @@ def _bootstrap_concierge():
         vector_store=vector_store,
         embedding_manager=embedder,
         ingestion_manager=ingestion_manager,
+        config=active_config,
         llm_adapter=llm_adapter,
     )
 

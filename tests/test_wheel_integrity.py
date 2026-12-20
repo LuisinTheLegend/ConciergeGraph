@@ -69,7 +69,6 @@ EXPECTED_LIVE_MODULES = [
     "interface/__init__.py",
     "interface/cli.py",
     "interface/mcp_server.py",
-    "interface/queue_writer.py",
     "services/__init__.py",
     "services/janitor.py",
     "storage/__init__.py",

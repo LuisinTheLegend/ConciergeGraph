@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
 
+from core.config import ConciergeConfig, DEFAULT_CONFIG
 from storage import SqliteStore
 from ingestion.parser import ParsedChunk
 
@@ -47,10 +48,10 @@ logger = logging.getLogger("grafo-concierge.summarizer")
 # ---------------------------------------------------------------------------
 
 MAX_RETRY_LOOPS: int = 3
-MAX_L0_TOKENS: int = 1000
-MAX_L1_TOKENS: int = 1500
-MAX_L2_TOKENS: int = 1500
-L2_RELEVANCE_THRESHOLD: float = 0.15
+MAX_L0_TOKENS: int = DEFAULT_CONFIG.max_l0_tokens
+MAX_L1_TOKENS: int = DEFAULT_CONFIG.max_l1_tokens
+MAX_L2_TOKENS: int = DEFAULT_CONFIG.max_l2_tokens
+L2_RELEVANCE_THRESHOLD: float = DEFAULT_CONFIG.l2_relevance_threshold
 
 # Tags indicating high priority (relevance score boost)
 HIGH_PRIORITY_TAGS: set[str] = {
@@ -445,13 +446,29 @@ class ZoomSummarizer:
         discarded from synthesis to keep the Compass concise.
     """
 
+    MAX_L0_TOKENS: int = DEFAULT_CONFIG.max_l0_tokens
+    MAX_L1_TOKENS: int = DEFAULT_CONFIG.max_l1_tokens
+    MAX_L2_TOKENS: int = DEFAULT_CONFIG.max_l2_tokens
+    L2_RELEVANCE_THRESHOLD: float = DEFAULT_CONFIG.l2_relevance_threshold
+
     def __init__(
         self,
         llm_adapter: LLMAdapter,
         sqlite_store: Optional[SqliteStore] = None,
+        config: Optional[ConciergeConfig] = None,
     ) -> None:
         self._llm = llm_adapter
         self._store = sqlite_store
+        self._config = config or DEFAULT_CONFIG
+        self._max_l0_tokens = self._config.max_l0_tokens
+        self._max_l1_tokens = self._config.max_l1_tokens
+        self._max_l2_tokens = self._config.max_l2_tokens
+        self._l2_relevance_threshold = self._config.l2_relevance_threshold
+        if config is not None:
+            self.MAX_L0_TOKENS = config.max_l0_tokens
+            self.MAX_L1_TOKENS = config.max_l1_tokens
+            self.MAX_L2_TOKENS = config.max_l2_tokens
+            self.L2_RELEVANCE_THRESHOLD = config.l2_relevance_threshold
 
     @property
     def is_enabled(self) -> bool:
@@ -473,7 +490,7 @@ class ZoomSummarizer:
         # Retry loop with Heuristic Fallback
         for attempt in range(1, MAX_RETRY_LOOPS + 1):
             try:
-                raw_response = self._llm.generate(prompt, max_tokens=MAX_L0_TOKENS)
+                raw_response = self._llm.generate(prompt, max_tokens=self._max_l0_tokens)
                 parsed = self._extract_json_with_fallback(raw_response)
 
                 if parsed and "summary" in parsed:
@@ -509,7 +526,7 @@ class ZoomSummarizer:
 
         # Dumb Summary — last resort
         logger.error("L0: all attempts failed for %s — generating Dumb Summary.", chunk.source_file)
-        dumb = self._generate_dumb_summary(chunk.content, MAX_L0_TOKENS)
+        dumb = self._generate_dumb_summary(chunk.content, self._max_l0_tokens)
         return SummaryResult(
             level=ZoomLevel.L0,
             summary=dumb,
@@ -533,7 +550,7 @@ class ZoomSummarizer:
             except Exception as e:
                 logger.error("L0 batch fallback — skip chunk %s: %s", chunk.source_file, e)
                 # Generates Dumb Summary to not lose the chunk
-                dumb = self._generate_dumb_summary(chunk.content, MAX_L0_TOKENS)
+                dumb = self._generate_dumb_summary(chunk.content, self._max_l0_tokens)
                 results.append(SummaryResult(
                     level=ZoomLevel.L0,
                     summary=dumb,
@@ -558,7 +575,7 @@ class ZoomSummarizer:
 
         for attempt in range(1, MAX_RETRY_LOOPS + 1):
             try:
-                raw_response = await self._llm.generate_async(prompt, max_tokens=MAX_L0_TOKENS)
+                raw_response = await self._llm.generate_async(prompt, max_tokens=self._max_l0_tokens)
                 parsed = self._extract_json_with_fallback(raw_response)
 
                 if parsed and "summary" in parsed:
@@ -594,7 +611,7 @@ class ZoomSummarizer:
 
         # Dumb Summary — last resort
         logger.error("L0 async: all attempts failed for %s — generating Dumb Summary.", chunk.source_file)
-        dumb = self._generate_dumb_summary(chunk.content, MAX_L0_TOKENS)
+        dumb = self._generate_dumb_summary(chunk.content, self._max_l0_tokens)
         return SummaryResult(
             level=ZoomLevel.L0,
             summary=dumb,
@@ -745,7 +762,7 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
 
         for attempt in range(1, MAX_RETRY_LOOPS + 1):
             try:
-                raw_response = self._llm.generate(prompt, max_tokens=MAX_L1_TOKENS)
+                raw_response = self._llm.generate(prompt, max_tokens=self._max_l1_tokens)
                 parsed = self._extract_json_with_fallback(raw_response)
 
                 if parsed and "summary" in parsed:
@@ -779,7 +796,7 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
 
         # Dumb Summary L1
         logger.error("L1: all attempts failed for %s — Dumb Summary.", cluster_label)
-        dumb = self._generate_dumb_summary(summaries_block, MAX_L1_TOKENS)
+        dumb = self._generate_dumb_summary(summaries_block, self._max_l1_tokens)
         return SummaryResult(
             level=ZoomLevel.L1,
             summary=dumb,
@@ -836,7 +853,7 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
         if pruned_count > 0:
             logger.info(
                 "Selective Amnesia: %d/%d modules pruned (threshold=%.2f).",
-                pruned_count, len(l1_summaries), L2_RELEVANCE_THRESHOLD,
+                pruned_count, len(l1_summaries), self._l2_relevance_threshold,
             )
 
         # Assemble block of summaries
@@ -856,7 +873,7 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
 
         for attempt in range(1, MAX_RETRY_LOOPS + 1):
             try:
-                raw_response = self._llm.generate(prompt, max_tokens=MAX_L2_TOKENS)
+                raw_response = self._llm.generate(prompt, max_tokens=self._max_l2_tokens)
                 parsed = self._extract_json_with_fallback(raw_response)
 
                 if parsed and "summary" in parsed:
@@ -896,7 +913,7 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
 
         # Dumb Summary L2
         logger.error("L2: all attempts failed for %s — Dumb Summary.", project_name)
-        dumb = self._generate_dumb_summary(summaries_block, MAX_L2_TOKENS)
+        dumb = self._generate_dumb_summary(summaries_block, self._max_l2_tokens)
         result = SummaryResult(
             level=ZoomLevel.L2,
             summary=dumb,
@@ -1046,9 +1063,11 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
     def _prune_low_relevance(
         self,
         summaries: list[SummaryResult],
-        threshold: float = L2_RELEVANCE_THRESHOLD,
+        threshold: Optional[float] = None,
     ) -> list[SummaryResult]:
         """Removes L1 summaries with relevance below the threshold."""
+        if threshold is None:
+            threshold = self._l2_relevance_threshold
         result: list[SummaryResult] = []
 
         for s in summaries:

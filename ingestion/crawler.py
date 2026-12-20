@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import stat
+from core.config import ConciergeConfig, DEFAULT_CONFIG
 from storage import SqliteStore
 from dataclasses import dataclass, field
 from enum import Enum
@@ -414,8 +415,8 @@ class ProjectCrawler:
         ".DS_Store", "Thumbs.db", "desktop.ini",
     ]
 
-    # Maximum file size for ingestion (10 MB)
-    MAX_FILE_SIZE_BYTES: int = 10 * 1024 * 1024
+    # Maximum file size for ingestion (synced with ConciergeConfig default: 10 MB)
+    MAX_FILE_SIZE_BYTES: int = DEFAULT_CONFIG.max_file_size_bytes
 
     # Read block size for hash (64 KB — memory efficiency)
     _HASH_BLOCK_SIZE: int = 65536
@@ -424,14 +425,19 @@ class ProjectCrawler:
         self,
         sqlite_store: "SqliteStore",
         ignore_dirs: Optional[set[str]] = None,
+        config: Optional[ConciergeConfig] = None,
     ) -> None:
         """Initializes the Crawler.
 
         Args:
             sqlite_store: SQLite facade for querying existing hashes.
             ignore_dirs: Extra directories to ignore (merge with DEFAULT_IGNORE_DIRS).
+            config: Centralized ConciergeConfig (defaults to DEFAULT_CONFIG).
         """
         self._store = sqlite_store
+        self._config = config or DEFAULT_CONFIG
+        if config is not None:
+            self.MAX_FILE_SIZE_BYTES = config.max_file_size_bytes
         self._ignore_dirs = self.DEFAULT_IGNORE_DIRS.copy()
         if ignore_dirs:
             self._ignore_dirs.update(ignore_dirs)

@@ -12,74 +12,32 @@ Validates four isolation and integrity contracts:
 Integrates with the live concurrency infrastructure (SDD-02).
 """
 
-import importlib
-import json
 import os
 import sqlite3
-import sys
 import tempfile
 import unittest
 
+from core.checkpointer import AgnosticCheckpointer
+from core.database import ConciergeDatabaseManager
 from storage.schema import SchemaManager
-
-
-# ── Surgical Import: loads modules directly without triggering package __init__.py ──
-
-_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-# 1) interface.queue_writer
-_qw_spec = importlib.util.spec_from_file_location(
-    "interface.queue_writer",
-    os.path.join(_project_root, "interface", "queue_writer.py"),
-)
-_qw_mod = importlib.util.module_from_spec(_qw_spec)
-sys.modules["interface.queue_writer"] = _qw_mod
-_qw_spec.loader.exec_module(_qw_mod)
-if "interface" not in sys.modules:
-    import interface
-setattr(sys.modules["interface"], "queue_writer", _qw_mod)
-SerializedWriteQueue = _qw_mod.SerializedWriteQueue
-
-# 2) core.database
-_db_spec = importlib.util.spec_from_file_location(
-    "core.database",
-    os.path.join(_project_root, "core", "database.py"),
-)
-_db_mod = importlib.util.module_from_spec(_db_spec)
-sys.modules["core.database"] = _db_mod
-_db_spec.loader.exec_module(_db_mod)
-ConciergeDatabaseManager = _db_mod.ConciergeDatabaseManager
-
-# 3) core.checkpointer
-_cp_spec = importlib.util.spec_from_file_location(
-    "core.checkpointer",
-    os.path.join(_project_root, "core", "checkpointer.py"),
-)
-_cp_mod = importlib.util.module_from_spec(_cp_spec)
-sys.modules["core.checkpointer"] = _cp_mod
-_cp_spec.loader.exec_module(_cp_mod)
-AgnosticCheckpointer = _cp_mod.AgnosticCheckpointer
 
 
 class TestAgnosticCheckpointerAndTimeTravel(unittest.TestCase):
     def setUp(self):
         self.db_fd, self.db_path = tempfile.mkstemp(suffix=".db")
 
-        # Apply official schema via SchemaManager before starting queue_writer
+        # Apply official schema via SchemaManager before starting ConnectionManager
         with sqlite3.connect(self.db_path) as conn:
             SchemaManager(conn).apply_full_schema()
 
-        # Initialize Phase 1 synchronous concurrency infrastructure
-        self.write_queue = SerializedWriteQueue(self.db_path)
-        self.write_queue.start()
-        self.db_manager = ConciergeDatabaseManager(self.db_path, self.write_queue)
+        # Initialize canonical concurrency infrastructure via ConciergeDatabaseManager
+        self.db_manager = ConciergeDatabaseManager(self.db_path)
 
         # Initialize the agnostic checkpointer
         self.checkpointer = AgnosticCheckpointer(self.db_manager)
 
     def tearDown(self):
-        self.write_queue.queue.put(None)
-        self.write_queue.join(timeout=10)
+        self.db_manager.close()
         os.close(self.db_fd)
         try:
             os.unlink(self.db_path)

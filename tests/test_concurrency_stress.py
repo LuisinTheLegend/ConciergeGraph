@@ -14,39 +14,10 @@ Asserções validadas:
 
 import unittest
 import os
-import sys
-import importlib
 import tempfile
 import threading
 
-
-# ── Importação cirúrgica: carrega os módulos diretamente sem acionar
-#    os __init__.py dos pacotes (que puxam dependências pesadas). ──
-
-_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-# 1) interface.queue_writer
-_qw_spec = importlib.util.spec_from_file_location(
-    "interface.queue_writer",
-    os.path.join(_project_root, "interface", "queue_writer.py"),
-)
-_qw_mod = importlib.util.module_from_spec(_qw_spec)
-sys.modules["interface.queue_writer"] = _qw_mod
-_qw_spec.loader.exec_module(_qw_mod)
-if "interface" not in sys.modules:
-    import interface
-setattr(sys.modules["interface"], "queue_writer", _qw_mod)
-SerializedWriteQueue = _qw_mod.SerializedWriteQueue
-
-# 2) core.database (depende de interface.queue_writer já registrado acima)
-_db_spec = importlib.util.spec_from_file_location(
-    "core.database",
-    os.path.join(_project_root, "core", "database.py"),
-)
-_db_mod = importlib.util.module_from_spec(_db_spec)
-sys.modules["core.database"] = _db_mod
-_db_spec.loader.exec_module(_db_mod)
-ConciergeDatabaseManager = _db_mod.ConciergeDatabaseManager
+from core.database import ConciergeDatabaseManager
 
 
 class TestConcurrencyAndDelta(unittest.TestCase):
@@ -54,12 +25,8 @@ class TestConcurrencyAndDelta(unittest.TestCase):
         # Cria banco físico temporário (WAL necessita de arquivo real)
         self.db_fd, self.db_path = tempfile.mkstemp(suffix=".db")
 
-        # Inicializa e inicia a thread única de gravação
-        self.write_queue = SerializedWriteQueue(self.db_path)
-        self.write_queue.start()
-
-        # Conecta o gerenciador do banco à fila
-        self.db_manager = ConciergeDatabaseManager(self.db_path, self.write_queue)
+        # Conecta o gerenciador do banco à fila serializada canônica (storage/connection.py)
+        self.db_manager = ConciergeDatabaseManager(self.db_path)
 
         # Cria explicitamente a tabela test_log necessária exclusivamente para este teste de estresse
         success, err = self.db_manager.write_query(
@@ -72,9 +39,8 @@ class TestConcurrencyAndDelta(unittest.TestCase):
         self.assertTrue(success, f"Falha ao criar test_log para o teste de estresse: {err}")
 
     def tearDown(self):
-        # Envia sinal de encerramento para a thread da fila
-        self.write_queue.queue.put(None)
-        self.write_queue.join(timeout=10)
+        # Encerra graciosamente a ConnectionManager e a thread da fila
+        self.db_manager.close()
 
         os.close(self.db_fd)
         try:
