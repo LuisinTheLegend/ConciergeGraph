@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Protocolo MCP](https://img.shields.io/badge/Protocolo-MCP-purple.svg)](https://modelcontextprotocol.io/)
 [![Ferramentas MCP](https://img.shields.io/badge/Ferramentas%20MCP-31-blue.svg)](docs-grafo-concierge/README.md)
-[![Testes Aprovados](https://img.shields.io/badge/Testes-406%20Aprovados-brightgreen.svg)](tests/)
+[![Testes Aprovados](https://img.shields.io/badge/Testes-471%20Aprovados-brightgreen.svg)](tests/)
 
 O Grafo Concierge é um servidor local-first de memória e grafo AST poliglota baseado no **Model Context Protocol (MCP)** que fornece a assistentes de código (Cursor, Claude Desktop e agentes autônomos) memória persistente de projetos, busca híbrida, esqueleto arquitetural `$0` no wakeup, rastreamento recursivo de chamadas, checkpoints duráveis de agentes e governança progressiva de menor privilégio — apoiado em **SQLite WAL (com FTS5)** e armazenamento vetorial plugável (**ChromaDB** por padrão, **Qdrant** opcional).
 
@@ -64,9 +64,9 @@ O Grafo Concierge é um servidor local-first de memória e grafo AST poliglota b
 
 ## Início Rápido
 
-### Instalação Rápida (`v4.2.0`)
+### Instalação Rápida (`v4.2.2`)
 
-> **Status de Release e PyPI:** A versão `4.2.0` sucede o lançamento `v4.1.1` (e a `v4.1.0`, que substituiu a versão legada `v3.8.2` no PyPI e a tag pré-auditoria `V4.0.0` no GitHub).
+> **Status de Release e PyPI:** A versão `4.2.2` sucede os lançamentos `v4.2.1` e `v4.2.0` (que sucederam `v4.1.1` e `v4.1.0`, substituindo a versão legada `v3.8.2` no PyPI e a tag pré-auditoria `V4.0.0` no GitHub).
 
 1. **Instalar via pip (ou a partir do código-fonte em modo editável):**
    ```bash
@@ -167,7 +167,7 @@ Exemplo reproduzível medido neste repositório (`--mode lightweight --json`, Wi
 
 ## Testes e Verificação
 
-O núcleo ativo V4 é coberto por **406 testes automatizados aprovados** (verificados em ordem normal e `--reverse`, além de CI em Linux, Windows e `docker-smoke` em container real):
+O núcleo ativo V4 é coberto por **471 testes automatizados aprovados** (verificados em ordem normal e `--reverse`, além de CI em Linux, Windows e `docker-smoke` em container real):
 
 ```bash
 python -m pytest tests/ -q

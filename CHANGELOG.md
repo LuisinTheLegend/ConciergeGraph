@@ -5,7 +5,24 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.
 
 ## [Unreleased]
 
-- Planejado para `v4.3`: adoção opcional da arquitetura *Escolha B* (`interface/queue_writer.py`).
+## [4.2.2] - 2026-12-20
+
+### Patch `v4.2.2` — Hardening de Isolamento Vetorial, Privacidade `INTERNAL`, SSE *Fail-Closed*, Storage/Janitor e Unificação da Fila de Escrita
+
+- **Onda 1 (`P0`, commit `73c4f6f`) — Isolamento Vetorial, Privacidade `INTERNAL` e SSE *Fail-Closed* (`core/project_index.py`, `core/vector_backend.py`, `interface/cli.py`, `interface/mcp_server.py`, `services/janitor.py`, `storage/base_backend.py`, `storage/vector_store.py`):**
+  - Restringido o escopo de `verify_sync`, `JanitorService._sync_vectors` e `concierge sync-vector` por projeto (ChromaDB e Qdrant) para evitar remoção ou contaminação de vetores entre projetos.
+  - Aplicado enforcement real de `privacy_level="INTERNAL"` (além de `PUBLIC` e `RESTRICTED`) em `ProjectIndex`, `find_similar`, `HybridSearchEngine` e no *fallback* FTS-only.
+  - Configurada inicialização *fail-closed* do servidor SSE fora de hosts loopback quando `GRAFO_API_KEY` não está definida.
+- **Onda 2A (`P1`, commit `eea2fbd`) — Qdrant Episódico, Ingestão/Renomeação/L2, Janitor e `GraphLogic` (`core/middleware.py`, `core/vector_backend.py`, `ingestion/crawler.py`, `ingestion/orchestrator.py`, `ingestion/summarizer.py`, `interface/mcp_server.py`, `services/janitor.py`, `storage/logic.py`, `storage/store.py`):**
+  - Corrigido o roteamento dinâmico de coleções no `QdrantVectorStore` antes da validação de payload, criação/fallback seguro de `episodic_memory` e sincronização em `store_fact`.
+  - Adicionada guarda contra autorreferência em `GrafoConcierge.add_reference_wing` (paridade com `ProjectIndex`) e observabilidade do alias `scope_type="project"` mantendo schema SQLite `3.9.0`.
+  - Corrigidos persistência L2 do Zoom Gear usando `project_uuid` real (não `folder_name`), preservação de arquivos renomeados sem edição de conteúdo no re-mining (sem remoção indevida no GC) e remoção do sufixo `::symbol` antes do agrupamento por diretório em `build_l1_clusters`.
+  - Endurecido o `JanitorService`: *fallback* para `last_commit_at` em `_archive_inactive_nodes`, filtro `valid_to_commit IS NULL` em `detect_communities` e disparo de `_auto_zoom` por delta de contagem de nós entre ciclos.
+  - Normalizados timestamps UTC (`tz-aware`, `Z` e `naive`) em `GraphLogic._calculate_decay`, tornada atômica a validação/atualização otimista em `GraphLogic.decay_trajectory` e restringida `SqliteStore.get_lightweight_topology(None)` a nós `ACTIVE` e arestas abertas.
+- **Onda 2B (`P2`, commit `19c57ed`) — Unificação da Fila de Escrita, `GRAFO_EMBEDDING_MODEL` e Limites Centralizados (`core/config.py`, `core/database.py`, `core/middleware.py`, `ingestion/crawler.py`, `ingestion/orchestrator.py`, `ingestion/summarizer.py`, `interface/cli.py`, `interface/mcp_server.py`, `main.py`, `storage/store.py`, `storage/vector_store.py`):**
+  - Removido `interface/queue_writer.py` (e suítes obsoletas `test_queue_writer_*`), eliminando imports reversos `core -> interface`, unificando `ConciergeDatabaseManager` e `AgnosticCheckpointer` no `storage/connection.py::ConnectionManager` canônico (`WAL`, `busy_timeout`, `PRAGMA foreign_keys = ON`) e compartilhando o `ConnectionManager` do store ativo em `GrafoConciergeServer`.
+  - Propagado `GRAFO_EMBEDDING_MODEL` / `ConciergeConfig.embedding_model` para `EmbeddingManager` em `main.bootstrap`, `interface.cli._bootstrap_concierge` e `GrafoConcierge` (mantendo `all-MiniLM-L6-v2` como padrão e respeitando `GRAFO_LIGHTWEIGHT_MODE=true`).
+  - Centralizados os limites oficiais em `ConciergeConfig` (`max_file_size_bytes=10 MB`, `max_l0_tokens=1000`, `max_l1_tokens=1500`, `max_l2_tokens=1500`) com propagação de overrides para `ProjectCrawler`, `IngestionManager` e `ZoomSummarizer`.
 
 ## [4.2.1] - 2026-12-11
 

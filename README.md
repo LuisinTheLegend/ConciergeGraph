@@ -9,7 +9,7 @@ English · [Português (Brasil)](README.pt-BR.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Protocol MCP](https://img.shields.io/badge/Protocol-MCP-purple.svg)](https://modelcontextprotocol.io/)
 [![MCP Tools](https://img.shields.io/badge/MCP%20Tools-31-blue.svg)](docs-grafo-concierge/README.md)
-[![Tests Passing](https://img.shields.io/badge/Tests-406%20Passed-brightgreen.svg)](tests/)
+[![Tests Passing](https://img.shields.io/badge/Tests-471%20Passed-brightgreen.svg)](tests/)
 
 Concierge Graph is a local-first memory and polyglot AST code graph server built around the **Model Context Protocol (MCP)** that gives AI coding assistants (Cursor, Claude Desktop, and autonomous agents) persistent project memory, hybrid retrieval, a `$0` architectural skeleton on wakeup, recursive call-chain queries, durable agent checkpoints, and least-privilege governed tool disclosure — backed by **SQLite WAL (with FTS5)** and pluggable vector storage (**ChromaDB** by default, optional **Qdrant**).
 
@@ -64,9 +64,9 @@ Concierge Graph is a local-first memory and polyglot AST code graph server built
 
 ## Quick Start
 
-### Quick Install (`v4.2.0`)
+### Quick Install (`v4.2.2`)
 
-> **Release & PyPI Status:** Version `4.2.0` builds on `v4.1.1` (and `v4.1.0`, which superseded the legacy `v3.8.2` PyPI release and pre-audit `V4.0.0` GitHub tag).
+> **Release & PyPI Status:** Version `4.2.2` builds on `v4.2.1` and `v4.2.0` (following `v4.1.1` and `v4.1.0`, which superseded the legacy `v3.8.2` PyPI release and pre-audit `V4.0.0` GitHub tag).
 
 1. **Install via pip (or from source in editable mode):**
    ```bash
@@ -167,7 +167,7 @@ Example reproducible output measured on this repository (`--mode lightweight --j
 
 ## Testing & Verification
 
-The active V4 core is covered by **406 passing automated tests** (verified in normal and `--reverse` order, plus CI across Linux, Windows, and real container `docker-smoke`):
+The active V4 core is covered by **471 passing automated tests** (verified in normal and `--reverse` order, plus CI across Linux, Windows, and real container `docker-smoke`):
 
 ```bash
 python -m pytest tests/ -q

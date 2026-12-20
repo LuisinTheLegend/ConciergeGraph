@@ -402,11 +402,11 @@ def test_t4_unified_version_local_priority_wheel_and_py310_fallback(
 
     with open(REPO_ROOT / "pyproject.toml", "rb") as f:
         pyproject_version = tomllib.load(f)["project"]["version"]
-    assert pyproject_version == "4.2.1"
+    assert pyproject_version == "4.2.2"
 
     # 1. Local pyproject.toml beats stale importlib.metadata (e.g. 4.1.0 installed wheel)
     monkeypatch.setattr(importlib.metadata, "version", lambda _name: "4.1.0")
-    assert version_mod.get_version() == "4.2.1"
+    assert version_mod.get_version() == "4.2.2"
 
     # 2. Missing local pyproject.toml simulates installed wheel -> falls back to metadata
     missing_toml = tmp_path / "missing" / "pyproject.toml"
@@ -423,7 +423,7 @@ def test_t4_unified_version_local_priority_wheel_and_py310_fallback(
     assert version_mod._read_local_pyproject_version(
         REPO_ROOT / "pyproject.toml",
         use_tomllib=False,
-    ) == "4.2.1"
+    ) == "4.2.2"
 
     foreign_toml = tmp_path / "foreign.toml"
     foreign_toml.write_text(
@@ -433,9 +433,9 @@ def test_t4_unified_version_local_priority_wheel_and_py310_fallback(
     assert version_mod._read_local_pyproject_version(foreign_toml, use_tomllib=False) is None
 
     # 5. All wrappers return unified version
-    assert _main_mod._get_package_version() == "4.2.1"
-    assert _mcp_mod._get_version() == "4.2.1"
-    assert _cli_mod._get_version() == "4.2.1"
+    assert _main_mod._get_package_version() == "4.2.2"
+    assert _mcp_mod._get_version() == "4.2.2"
+    assert _cli_mod._get_version() == "4.2.2"
 
 
 # ---------------------------------------------------------------------------
