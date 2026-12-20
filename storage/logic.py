@@ -138,41 +138,41 @@ class GraphLogic:
                 f"Accepted values: {sorted(VALID_STATUSES)}"
             )
 
-        # Reading current status
-        with self._conn.read() as conn:
+        # Atomic read + state-machine validation + optimistic update inside serialized write queue
+        def _do(conn: Any, tid: int, target_status: str) -> str:
             row = conn.execute(
                 "SELECT id, status FROM trajectories WHERE id = ?",
-                (trajectory_id,)
+                (tid,)
             ).fetchone()
+            if row is None:
+                raise TrajectoryNotFoundError(
+                    f"Trajectory ID={tid} not found."
+                )
 
-        if row is None:
-            raise TrajectoryNotFoundError(
-                f"Trajectory ID={trajectory_id} not found."
+            current_status = row["status"]
+            allowed = self._VALID_TRANSITIONS.get(current_status, frozenset())
+            if target_status not in allowed:
+                raise InvalidTransitionError(
+                    f"Illegal transition: {current_status} → {target_status}. "
+                    f"Allowed transitions from '{current_status}': {sorted(allowed) or 'none (terminal)'}"
+                )
+
+            cursor = conn.execute(
+                "UPDATE trajectories SET status = ? WHERE id = ? AND status = ?",
+                (target_status, tid, current_status)
             )
+            if cursor.rowcount == 0:
+                raise InvalidTransitionError(
+                    f"Concurrent status change prevented transition {current_status} → {target_status} "
+                    f"for trajectory ID={tid}."
+                )
+            return current_status
 
-        current_status = row["status"]
-
-        # Validation 2: is transition legal?
-        allowed = self._VALID_TRANSITIONS.get(current_status, frozenset())
-        if new_status not in allowed:
-            raise InvalidTransitionError(
-                f"Illegal transition: {current_status} → {new_status}. "
-                f"Allowed transitions from '{current_status}': {sorted(allowed) or 'none (terminal)'}"
-            )
-
-        # Serialized write
-        def _do(conn: Any, tid: int, status: str) -> bool:
-            conn.execute(
-                "UPDATE trajectories SET status = ? WHERE id = ?",
-                (status, tid)
-            )
-            return True
-
-        result = self._conn.write(_do, trajectory_id, new_status)
+        previous_status = self._conn.write(_do, trajectory_id, new_status)
         logger.info(
-            "Trajectory ID=%d: %s → %s", trajectory_id, current_status, new_status
+            "Trajectory ID=%d: %s → %s", trajectory_id, previous_status, new_status
         )
-        return result
+        return True
 
     def bulk_decay_stale_trajectories(
         self, project_uuid: str, stale_threshold_days: int = 30
@@ -353,10 +353,17 @@ class GraphLogic:
             Score in interval [RECENCY_MIN_SCORE, 1.0].
         """
         try:
-            commit_dt = datetime.fromisoformat(last_commit_at)
-            now = datetime.utcnow()
+            raw = last_commit_at.strip()
+            if raw.endswith(("Z", "z")):
+                raw = raw[:-1] + "+00:00"
+            commit_dt = datetime.fromisoformat(raw)
+            if commit_dt.tzinfo is None:
+                commit_dt = commit_dt.replace(tzinfo=timezone.utc)
+            else:
+                commit_dt = commit_dt.astimezone(timezone.utc)
+            now = datetime.now(timezone.utc)
             delta_days = max((now - commit_dt).total_seconds() / 86400, 0.0)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             logger.warning("invalid last_commit_at: '%s'. Using minimum score.", last_commit_at)
             return self.RECENCY_MIN_SCORE
 

@@ -1869,10 +1869,15 @@ class IngestionManager:
 
         # Generate L2 (Compass)
         project = self._store.get_project(project_uuid)
-        project_name = project.get("folder_name", project_uuid)
+        resolved_uuid = project.get("uuid", project_uuid)
+        project_name = project.get("folder_name", resolved_uuid)
 
         try:
-            l2 = self._summarizer.summarize_l2(l1_summaries, project_name)
+            l2 = self._summarizer.summarize_l2(
+                l1_summaries,
+                project_name,
+                project_uuid=resolved_uuid,
+            )
             logger.info("L2 Compass generated: %s", l2.summary[:80])
         except Exception as e:
             logger.error("L2 (Compass) failed for %s: %s", project_name, e)

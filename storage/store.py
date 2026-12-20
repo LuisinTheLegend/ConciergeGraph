@@ -374,13 +374,21 @@ class SqliteStore:
                 JOIN nodes n2 ON e.target_id = n2.id
                 WHERE n1.project_uuid = ? AND n2.project_uuid = ?
                   AND n1.status = 'ACTIVE' AND n2.status = 'ACTIVE'
+                  AND e.valid_to_commit IS NULL
             """
             edges_params = [project_uuid, project_uuid]
         else:
             nodes_sql = "SELECT id AS node_id, label AS name, node_type FROM nodes WHERE status = 'ACTIVE'"
             nodes_params = []
 
-            edges_sql = "SELECT source_id AS source, target_id AS target, relation_type AS edge_type FROM edges"
+            edges_sql = """
+                SELECT e.source_id AS source, e.target_id AS target, e.relation_type AS edge_type
+                FROM edges e
+                JOIN nodes n1 ON e.source_id = n1.id
+                JOIN nodes n2 ON e.target_id = n2.id
+                WHERE n1.status = 'ACTIVE' AND n2.status = 'ACTIVE'
+                  AND e.valid_to_commit IS NULL
+            """
             edges_params = []
 
         with self._conn_mgr.read() as conn:

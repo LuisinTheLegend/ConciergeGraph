@@ -583,6 +583,24 @@ class ProjectCrawler:
         current_hashes: set[str] = set()
         current_files: set[str] = set()
 
+        existing_nodes: Optional[list[dict]] = None
+        existing_by_path_hash: dict[tuple[str, str], int] = {}
+        try:
+            fetched_nodes = self._store.get_nodes_by_project(project_uuid)
+            if isinstance(fetched_nodes, list):
+                existing_nodes = fetched_nodes
+                for node in fetched_nodes:
+                    if node.get("type") in ("directory", "cluster", "project"):
+                        continue
+                    label = str(node.get("label") or "")
+                    fhash = node.get("file_hash")
+                    if not label or not fhash:
+                        continue
+                    node_rel = label.split("::", 1)[0].replace("\\", "/")
+                    existing_by_path_hash.setdefault((node_rel, str(fhash)), node["id"])
+        except Exception as e:
+            logger.debug("Crawl: could not preload existing nodes for rename check: %s", e)
+
         for filepath, relative_filepath, size_bytes, category, extension in self._iter_eligible_files(root):
             # --- Compute SHA256 ---
             file_hash = self.compute_file_hash(str(filepath))
@@ -590,11 +608,20 @@ class ProjectCrawler:
                 # Reading error — skip (already logged by compute_file_hash)
                 continue
 
+            norm_rel = relative_filepath.replace("\\", "/")
             current_hashes.add(file_hash)
-            current_files.add(relative_filepath)
+            current_files.add(norm_rel)
 
-            # --- Delta Check via SqliteStore ---
+            # --- Delta Check via SqliteStore (hash + path to survive renames) ---
             existing_node = self._store.find_node_by_hash(project_uuid, file_hash)
+            matched_node_id: Optional[int] = None
+            if existing_node is not None:
+                existing_label = str(existing_node.get("label") or "")
+                existing_rel = existing_label.split("::", 1)[0].replace("\\", "/")
+                if existing_rel == norm_rel:
+                    matched_node_id = existing_node["id"]
+                elif (norm_rel, file_hash) in existing_by_path_hash:
+                    matched_node_id = existing_by_path_hash[(norm_rel, file_hash)]
 
             result = CrawlResult(
                 absolute_path=str(filepath),
@@ -603,8 +630,8 @@ class ProjectCrawler:
                 category=category,
                 extension=extension,
                 size_bytes=size_bytes,
-                is_new=(existing_node is None),
-                existing_node_id=existing_node["id"] if existing_node else None,
+                is_new=(matched_node_id is None),
+                existing_node_id=matched_node_id,
             )
 
             if result.is_new:
@@ -618,7 +645,11 @@ class ProjectCrawler:
             report.total_scanned += 1
 
         # --- Detect orphan nodes for Garbage Collection ---
-        report.deleted_node_ids = self._detect_deleted_nodes(project_uuid, current_files)
+        report.deleted_node_ids = self._detect_deleted_nodes(
+            project_uuid,
+            current_files,
+            existing_nodes=existing_nodes,
+        )
 
         logger.info(
             "Crawl completed: %d scanned, %d new, %d unchanged, %d deleted (GC).",
@@ -703,6 +734,7 @@ class ProjectCrawler:
         self,
         project_uuid: str,
         current_files: set[str],
+        existing_nodes: Optional[list[dict]] = None,
     ) -> list[int]:
         """Detects nodes in SQLite whose files no longer exist on disk.
 
@@ -715,6 +747,7 @@ class ProjectCrawler:
         Args:
             project_uuid: UUID of the project.
             current_files: Set of relative paths of files existing on disk.
+            existing_nodes: Optional preloaded project nodes list.
 
         Returns:
             List of orphan node_ids for removal.
@@ -722,8 +755,12 @@ class ProjectCrawler:
         orphan_ids: list[int] = []
 
         try:
-            # Fetch all project nodes from SQLite
-            all_nodes = self._store.get_nodes_by_project(project_uuid)
+            # Fetch all project nodes from SQLite when not preloaded
+            all_nodes = (
+                existing_nodes
+                if existing_nodes is not None
+                else self._store.get_nodes_by_project(project_uuid)
+            )
             for node in all_nodes:
                 # Only nodes that are not directories or projects
                 if node.get("type") in ("directory", "cluster", "project"):
@@ -734,7 +771,7 @@ class ProjectCrawler:
                     continue
 
                 # The label is formatted as 'rel_path::symbol_name' or 'rel_path'
-                rel_path = label.split("::")[0]
+                rel_path = label.split("::", 1)[0].replace("\\", "/")
 
                 # If the file no longer exists on disk → orphan node
                 if rel_path not in current_files:

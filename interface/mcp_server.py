@@ -1951,6 +1951,7 @@ class GrafoConciergeServer:
         if scope_type.strip().lower() == "project":
             payload["effective_scope_type"] = eff_scope_type
             payload["effective_scope_id"] = eff_scope_id
+            payload["scope_alias_note"] = GrafoConcierge._PROJECT_SCOPE_ALIAS_NOTE
         return payload
 
     # ===================================================================
@@ -1978,6 +1979,7 @@ class GrafoConciergeServer:
         if scope_type.strip().lower() == "project":
             payload["effective_scope_type"] = eff_scope_type
             payload["effective_scope_id"] = eff_scope_id
+            payload["scope_alias_note"] = GrafoConcierge._PROJECT_SCOPE_ALIAS_NOTE
         return payload
 
     # ===================================================================

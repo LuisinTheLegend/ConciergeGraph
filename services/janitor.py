@@ -150,6 +150,9 @@ class JanitorService:
         # Vector payloads in tests or mock vector stores
         self.vector_payloads: dict[int, dict[str, Any]] = {}
 
+        # Delta tracking for Auto-Zoom per project
+        self._last_zoom_node_counts: dict[str, int] = {}
+
         logger.info(
             "JanitorService initialized: stale=%dd, zoom_threshold=%d, inactive=%dd, super_node_threshold=%d",
             stale_days, auto_zoom_threshold, inactive_days, super_node_threshold,
@@ -427,6 +430,28 @@ class JanitorService:
     # STEP 3: Inactive Nodes Archiving
     # ===================================================================
 
+    @staticmethod
+    def _parse_utc_timestamp(value: Any) -> Optional[datetime]:
+        """Parses a timestamp value (str or datetime) into UTC timezone-aware datetime."""
+        if isinstance(value, datetime):
+            dt = value
+        elif isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return None
+            if raw.endswith(("Z", "z")):
+                raw = raw[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+        else:
+            return None
+
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
     def _archive_inactive_nodes(self, project_uuid: str, report: MaintenanceReport) -> int:
         """Marks nodes without recent access as ARCHIVED."""
         try:
@@ -436,13 +461,18 @@ class JanitorService:
             archived = 0
 
             for node in nodes:
-                # Uses last_accessed if available, otherwise updated_at
-                last_access = node.get("last_accessed") or node.get("updated_at") or node.get("created_at")
+                # nodes table has last_accessed and last_commit_at (no updated_at/created_at)
+                last_access = node.get("last_accessed") or node.get("last_commit_at")
                 if not last_access:
                     continue
 
-                # Normalizes to comparable string
-                if isinstance(last_access, str) and last_access < threshold_str:
+                parsed_ts = self._parse_utc_timestamp(last_access)
+                is_inactive = (
+                    parsed_ts < threshold
+                    if parsed_ts is not None
+                    else (isinstance(last_access, str) and last_access < threshold_str)
+                )
+                if is_inactive:
                     try:
                         self._store.update_node(node["id"], status="ARCHIVED")
                         archived += 1
@@ -476,26 +506,29 @@ class JanitorService:
             return
 
         try:
-            # Count active nodes — proxy for recent activity
+            # Count delta of active nodes since the last Auto-Zoom for this project
             nodes = self._store.get_nodes_by_project(project_uuid, status="ACTIVE")
-            recent_count = len(nodes)
+            current_count = len(nodes)
+            last_count = self._last_zoom_node_counts.get(project_uuid, 0)
+            delta = abs(current_count - last_count)
 
-            if recent_count < self._zoom_threshold:
+            if delta < self._zoom_threshold:
                 logger.debug(
-                    "Auto-Zoom: %d recent changes < threshold %d — ignored.",
-                    recent_count, self._zoom_threshold,
+                    "Auto-Zoom: delta=%d (current=%d, last=%d) < threshold=%d — ignored.",
+                    delta, current_count, last_count, self._zoom_threshold,
                 )
                 return
 
             logger.info(
-                "Auto-Zoom: %d recent changes >= threshold %d — triggering Zoom Gear...",
-                recent_count, self._zoom_threshold,
+                "Auto-Zoom: delta=%d (current=%d, last=%d) >= threshold=%d — triggering Zoom Gear...",
+                delta, current_count, last_count, self._zoom_threshold,
             )
 
             zoom_result = self._ingestion.generate_project_context(project_uuid)
+            self._last_zoom_node_counts[project_uuid] = current_count
             report.zoom_triggered = True
             report.zoom_l1_count = zoom_result.get("l1_count", 0)
-            report.zoom_l2_summary = zoom_result.get("l2_summary", "")
+            report.zoom_l2_summary = zoom_result.get("l2_summary") or ""
 
             logger.info(
                 "Auto-Zoom: %d L1s generated, L2 Compass = %.60s...",
@@ -537,7 +570,7 @@ class JanitorService:
                 """
                 SELECT n.id
                 FROM nodes n
-                LEFT JOIN edges e ON n.id = e.target_id
+                LEFT JOIN edges e ON n.id = e.target_id AND e.valid_to_commit IS NULL
                 WHERE n.project_uuid = ? AND n.status = 'ACTIVE'
                 GROUP BY n.id
                 HAVING COUNT(e.source_id) >= ?
@@ -561,12 +594,14 @@ class JanitorService:
                         JOIN community c ON e.target_id = c.id
                         JOIN nodes n ON e.source_id = n.id
                         WHERE c.depth < 5 AND n.project_uuid = ? AND n.status = 'ACTIVE'
+                          AND e.valid_to_commit IS NULL
                         UNION
                         SELECT e.target_id, c.depth + 1
                         FROM edges e
                         JOIN community c ON e.source_id = c.id
                         JOIN nodes n ON e.target_id = n.id
                         WHERE c.depth < 5 AND n.project_uuid = ? AND n.status = 'ACTIVE'
+                          AND e.valid_to_commit IS NULL
                     )
                     SELECT DISTINCT id FROM community
                     """,

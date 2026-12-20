@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid as uuid_lib
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from core.config import ConciergeConfig, DEFAULT_CONFIG
@@ -329,6 +329,11 @@ class GrafoConcierge:
 
     _STORAGE_FACT_SCOPES: frozenset[str] = frozenset({"user", "session", "agent", "org"})
     _VALID_FACT_SCOPES: frozenset[str] = frozenset({"project", "user", "session", "agent", "org"})
+    _PROJECT_SCOPE_ALIAS_NOTE: str = (
+        "scope_type='project' is stored under scope_type='user' (scope_id=<folder_name>) "
+        "to satisfy the semantic_facts CHECK(scope_type IN ('user','session','agent','org')) "
+        "constraint without schema migration and surface automatically in concierge_wakeup."
+    )
 
     def __init__(
         self,
@@ -1238,6 +1243,7 @@ class GrafoConcierge:
             RuntimeError: If SemanticExtractor is not configured.
         """
         eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
+        is_project_alias = scope_type.strip().lower() == "project"
 
         if self._semantic_extractor is None:
             def _do_direct_store(conn) -> list[dict]:
@@ -1250,27 +1256,29 @@ class GrafoConcierge:
                     "fact_id": fact_id
                 }]
             results = self._store.write_callback(_do_direct_store)
-            logger.info("store_fact (direct fallback): scope=%s/%s, fact_id=%s", eff_scope_type, eff_scope_id, results[0].get("fact_id"))
-            return results
-
-        def _do_store(conn) -> list[dict]:
-            return self._semantic_extractor.evaluate_and_store_facts(
-                conn=conn,
-                scope_type=eff_scope_type,
-                scope_id=eff_scope_id,
-                new_facts=[fact_statement],
+            logger.info(
+                "store_fact (direct fallback): scope=%s/%s, fact_id=%s",
+                eff_scope_type, eff_scope_id, results[0].get("fact_id"),
             )
+        else:
+            def _do_store(conn) -> list[dict]:
+                return self._semantic_extractor.evaluate_and_store_facts(
+                    conn=conn,
+                    scope_type=eff_scope_type,
+                    scope_id=eff_scope_id,
+                    new_facts=[fact_statement],
+                )
 
-        results = self._store.write_callback(_do_store)
-        logger.info(
-            "store_fact: scope=%s/%s, results=%d",
-            eff_scope_type, eff_scope_id, len(results),
-        )
+            results = self._store.write_callback(_do_store)
+            logger.info(
+                "store_fact: scope=%s/%s, results=%d",
+                eff_scope_type, eff_scope_id, len(results),
+            )
 
         # Episodic vector synchronization if vector backend is QdrantVectorStore
         try:
             from core.vector_backend import QdrantVectorStore
-            if isinstance(self._vector, QdrantVectorStore) and results:
+            if isinstance(self._vector, QdrantVectorStore) and self._embedder is not None and results:
                 for fact in results:
                     fact_id = fact.get("fact_id")
                     statement = fact.get("updated_statement") or fact.get("fact")
@@ -1280,7 +1288,7 @@ class GrafoConcierge:
                             metadata = {
                                 "scope_type": eff_scope_type,
                                 "scope_id": eff_scope_id,
-                                "timestamp": datetime.utcnow().isoformat() + "Z",
+                                "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                                 "utility_alpha": 1.0,
                                 "utility_beta": 1.0,
                                 "fact_id": fact_id,
@@ -1294,6 +1302,13 @@ class GrafoConcierge:
                             logger.info("Semantic fact %d synchronized in Qdrant (episodic_memory).", fact_id)
         except Exception as q_err:
             logger.warning("Failed to synchronize semantic fact in Qdrant: %s", q_err)
+
+        if is_project_alias and results:
+            for item in results:
+                if isinstance(item, dict):
+                    item.setdefault("effective_scope_type", eff_scope_type)
+                    item.setdefault("effective_scope_id", eff_scope_id)
+                    item.setdefault("scope_alias_note", self._PROJECT_SCOPE_ALIAS_NOTE)
 
         return results
 
@@ -1421,12 +1436,25 @@ class GrafoConcierge:
     def add_reference_wing(self, project_uuid: str, wing_name: str) -> None:
         """Associates a Reference Wing to the project.
 
+        Rejects empty wing names and self-references to the project's Primary Wing.
+
         Args:
             project_uuid: Project UUID.
             wing_name: Wing name to associate.
+
+        Raises:
+            ValueError: If wing_name is empty or matches the project's Primary Wing.
         """
-        self._store.add_reference_wing(project_uuid, wing_name)
-        logger.info("add_reference_wing: %s → wing=%s", project_uuid, wing_name)
+        if not isinstance(wing_name, str) or not wing_name.strip():
+            raise ValueError("wing_name cannot be empty.")
+        clean_wing = wing_name.strip()
+        primary = self._project_index.get_primary_wing(project_uuid)
+        if clean_wing == primary:
+            raise ValueError(
+                f"Reference Wing '{clean_wing}' cannot be identical to Primary Wing '{primary}'."
+            )
+        self._project_index.add_reference_wing(project_uuid, clean_wing)
+        logger.info("add_reference_wing: %s → wing=%s", project_uuid, clean_wing)
 
     def remove_reference_wing(self, project_uuid: str, wing_name: str) -> None:
         """Removes a Reference Wing from the project.

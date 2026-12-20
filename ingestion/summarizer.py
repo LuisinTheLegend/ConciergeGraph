@@ -800,10 +800,11 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
         clusters: dict[str, list[SummaryResult]] = {}
 
         for s in l0_summaries:
-            # Extract parent directory from source_label (relative_path)
-            label = s.source_label.replace("\\", "/")
-            if "/" in label:
-                parent = label.rsplit("/", 1)[0]
+            # Strip ::symbol_name before splitting parent directory so slashes in
+            # symbol names or Markdown headings (e.g. docs/guide.md::CI/CD) stay intact.
+            file_path = s.source_label.split("::", 1)[0].replace("\\", "/")
+            if "/" in file_path:
+                parent = file_path.rsplit("/", 1)[0]
             else:
                 parent = "<root>"
 
@@ -822,11 +823,13 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
         self,
         l1_summaries: list[SummaryResult],
         project_name: str,
+        project_uuid: Optional[str] = None,
     ) -> SummaryResult:
         """Generates Context Compass (L2) from L1 summaries.
 
         Applies Relevance Pruning (Selective Amnesia) before synthesis.
         """
+        target_project_id = project_uuid or project_name
         # Pruning — remove trivial modules
         pruned = self._prune_low_relevance(l1_summaries)
         pruned_count = len(l1_summaries) - len(pruned)
@@ -876,7 +879,7 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
 
                     # Persists Compass in SqliteStore (if available)
                     if self._store is not None:
-                        self._persist_l2(project_name, result)
+                        self._persist_l2(target_project_id, result)
 
                     return result
 
@@ -906,16 +909,21 @@ Respond with ONLY the JSON array, no markdown fences, no extra text."""
             relevance_score=1.0,
         )
         if self._store is not None:
-            self._persist_l2(project_name, result)
+            self._persist_l2(target_project_id, result)
         return result
 
-    def _persist_l2(self, project_name: str, result: SummaryResult) -> None:
+    def _persist_l2(self, project_uuid: str, result: SummaryResult) -> None:
         """Writes the L2 Compass in the summary field of the project in SqliteStore."""
         try:
-            self._store.update_project(project_name, summary=result.summary)
-            logger.info("L2 Compass persisted for project %s.", project_name)
+            resolved_uuid = project_uuid
+            if hasattr(self._store, "get_project"):
+                project = self._store.get_project(project_uuid)
+                if isinstance(project, dict) and project.get("uuid"):
+                    resolved_uuid = project["uuid"]
+            self._store.update_project(resolved_uuid, summary=result.summary)
+            logger.info("L2 Compass persisted for project %s.", resolved_uuid)
         except Exception as e:
-            logger.error("Failed to persist L2 Compass for %s: %s", project_name, e)
+            logger.error("Failed to persist L2 Compass for %s: %s", project_uuid, e)
 
     # ===================================================================
     # HEURISTIC FALLBACK & RETRY LOOP

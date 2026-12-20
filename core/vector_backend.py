@@ -64,6 +64,7 @@ class QdrantVectorStore(BaseVectorBackend):
         # Dynamic connection control and backoff
         self._connected = False
         self._client: Optional[qdrant_client.QdrantClient] = None
+        self._ensured_collections: set[str] = set()
         self._backoff = 1.0
         self._max_backoff = 60.0
         self._last_connect_attempt = 0.0
@@ -109,6 +110,7 @@ class QdrantVectorStore(BaseVectorBackend):
         except Exception as e:
             self._connected = False
             self._client = None
+            self._ensured_collections.clear()
             logger.warning(
                 "Failed to connect or initialize Qdrant collections: %s. Next attempt in %.1fs",
                 e,
@@ -135,6 +137,7 @@ class QdrantVectorStore(BaseVectorBackend):
                 logger.info("Qdrant collection '%s' created successfully.", name)
             else:
                 logger.debug("Qdrant collection '%s' already exists.", name)
+            self._ensured_collections.add(name)
         except Exception as e:
             logger.error("Failed to initialize Qdrant collection '%s': %s", name, e)
             raise
@@ -146,9 +149,29 @@ class QdrantVectorStore(BaseVectorBackend):
             logger.warning("Operation ignored: Qdrant in NO-OP mode")
             self._last_warn_time = current_time
 
-    def _validate_payload(self, metadata: dict) -> None:
+    def _resolve_target_collection(self, metadata: dict) -> str:
+        """Resolves the target Qdrant collection dynamically from payload metadata."""
+        return "episodic_memory" if "timestamp" in metadata else self._collection_name
+
+    def _ensure_target_collection_safe(self, collection: str) -> bool:
+        """Ensures target collection exists without raising on transient/readonly errors."""
+        if collection in self._ensured_collections:
+            return True
+        try:
+            self._ensure_collection(collection)
+            return True
+        except Exception as e:
+            logger.warning(
+                "Qdrant collection '%s' unavailable; skipping vector upsert safely: %s",
+                collection,
+                e,
+            )
+            return False
+
+    def _validate_payload(self, metadata: dict, target_collection: Optional[str] = None) -> None:
         """Validates the mandatory fields depending on the target collection."""
-        if self._collection_name == "episodic_memory":
+        collection = target_collection if target_collection is not None else self._collection_name
+        if collection == "episodic_memory":
             required = ["scope_type", "scope_id", "timestamp", "utility_alpha", "utility_beta"]
             for r in required:
                 if r not in metadata:
@@ -184,21 +207,48 @@ class QdrantVectorStore(BaseVectorBackend):
             self._log_noop_warning()
             return
 
-        self._validate_payload(metadata)
+        target_collection = self._resolve_target_collection(metadata)
+        self._validate_payload(metadata, target_collection)
 
-        collection = "episodic_memory" if "timestamp" in metadata else self._collection_name
+        if not self._ensure_target_collection_safe(target_collection):
+            return
 
-        self._client.upsert(
-            collection_name=collection,
-            points=[
-                qdrant_models.PointStruct(
-                    id=doc_id if isinstance(doc_id, (int, str)) else hash(doc_id),
-                    vector=embedding,
-                    payload=metadata
-                )
-            ]
+        point = qdrant_models.PointStruct(
+            id=doc_id if isinstance(doc_id, (int, str)) else hash(doc_id),
+            vector=embedding,
+            payload=metadata
         )
-        logger.debug("Embedding stored in Qdrant (collection: %s): %s", collection, doc_id)
+
+        try:
+            self._client.upsert(
+                collection_name=target_collection,
+                points=[point]
+            )
+        except Exception as e:
+            if target_collection != "episodic_memory":
+                raise
+            logger.warning(
+                "Qdrant upsert to '%s' failed (%s); attempting collection re-ensure once.",
+                target_collection,
+                e,
+            )
+            self._ensured_collections.discard(target_collection)
+            if not self._ensure_target_collection_safe(target_collection):
+                return
+            try:
+                self._client.upsert(
+                    collection_name=target_collection,
+                    points=[point]
+                )
+            except Exception as retry_err:
+                logger.warning(
+                    "Qdrant episodic upsert failed after re-ensure for '%s': %s",
+                    target_collection,
+                    retry_err,
+                )
+                return
+
+        logger.debug("Embedding stored in Qdrant (collection: %s): %s", target_collection, doc_id)
 
     def store_embeddings_batch(self, items: list[dict]) -> int:
         """Stores multiple embeddings in batch in Qdrant (with multiple collections support)."""
@@ -218,12 +268,12 @@ class QdrantVectorStore(BaseVectorBackend):
                 continue
 
             try:
-                self._validate_payload(metadata)
-                collection = "episodic_memory" if "timestamp" in metadata else self._collection_name
-                if collection not in points_by_collection:
-                    points_by_collection[collection] = []
+                target_collection = self._resolve_target_collection(metadata)
+                self._validate_payload(metadata, target_collection)
+                if target_collection not in points_by_collection:
+                    points_by_collection[target_collection] = []
 
-                points_by_collection[collection].append(
+                points_by_collection[target_collection].append(
                     qdrant_models.PointStruct(
                         id=doc_id if isinstance(doc_id, (int, str)) else hash(doc_id),
                         vector=embedding,
@@ -237,6 +287,8 @@ class QdrantVectorStore(BaseVectorBackend):
         total_upserted = 0
         for collection, points in points_by_collection.items():
             if points:
+                if not self._ensure_target_collection_safe(collection):
+                    continue
                 self._client.upsert(
                     collection_name=collection,
                     points=points
