@@ -183,7 +183,11 @@ class BaseVectorBackend(ABC):
         ...
 
     @abstractmethod
-    def verify_sync(self, sqlite_node_ids: set[int]) -> list[str]:
+    def verify_sync(
+        self,
+        sqlite_node_ids: set[int],
+        project_uuid: Optional[str] = None,
+    ) -> list[str]:
         """Reconciliation Loop — detects orphan vectors in the backend.
 
         Compares existing IDs in the vector backend with valid IDs
@@ -191,6 +195,10 @@ class BaseVectorBackend(ABC):
 
         Args:
             sqlite_node_ids: Set of valid node_ids in SQLite.
+            project_uuid: If provided, strictly scopes the check to vectors whose
+                metadata matches this project_uuid (never deletes vectors from other
+                projects). Pass None only when sqlite_node_ids contains active node
+                IDs from ALL projects.
 
         Returns:
             List of orphan doc_ids that should be deleted.

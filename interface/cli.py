@@ -276,37 +276,38 @@ def cmd_projects(args, gc, store):
 
 def cmd_sync_vector(args, gc, store):
     """Synchronizes and reconciles missing embeddings in the active vector store manually."""
-    from services.janitor import JanitorService, MaintenanceReport
-    
+    from services.janitor import JanitorService
+
     # Initializes local JanitorService
     janitor = JanitorService(
         sqlite_store=store,
         vector_store=gc._vector,
         ingestion_manager=gc._ingestion,
     )
-    
+
+    all_projects = store.list_projects()
+    project_names = {p["uuid"]: p.get("folder_name", p["uuid"]) for p in all_projects}
+
     projects_to_sync = []
     if args.project:
         projects_to_sync.append(_resolve_cli_project(gc, args.project))
     else:
-        all_projects = store.list_projects()
         projects_to_sync = [p["uuid"] for p in all_projects]
-        
+
     if not projects_to_sync:
         print("No registered projects found to synchronize.")
         return
-        
+
     print(f"Starting manual batch vector reconciliation for {len(projects_to_sync)} projects...")
     for p_uuid in projects_to_sync:
-        p_name = next((p["folder_name"] for p in store.list_projects() if p["uuid"] == p_uuid), p_uuid)
+        p_name = project_names.get(p_uuid, p_uuid)
         print(f"-> Synchronizing project: {p_name} ({p_uuid})...")
-        report = MaintenanceReport()
-        # Executes bidirectional reconciliation (deletes orphans and generates missing)
-        janitor._sync_vectors(p_uuid, report)
+        # Executes bidirectional reconciliation strictly scoped to p_uuid
+        report = janitor.sync_project_vectors(p_uuid)
         if report.errors:
             print(f"   [ERROR] {report.errors[0]}")
         else:
-            print(f"   [OK] Vector reconciliation completed successfully.")
+            print("   [OK] Vector reconciliation completed successfully.")
     print("Reconciliation and synchronization finished!")
 
 

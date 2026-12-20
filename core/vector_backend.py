@@ -324,27 +324,69 @@ class QdrantVectorStore(BaseVectorBackend):
             logger.error("Failed to delete batch in Qdrant: %s", e)
             return 0
 
-    def verify_sync(self, sqlite_node_ids: set[int]) -> list[str]:
-        """Detects orphan vectors in Qdrant."""
+    def verify_sync(
+        self,
+        sqlite_node_ids: set[int],
+        project_uuid: Optional[str] = None,
+    ) -> list[str]:
+        """Detects orphan vectors in Qdrant.
+
+        Args:
+            sqlite_node_ids: Set of valid node_ids in SQLite.
+            project_uuid: Optional project UUID to strictly scope the scan.
+                Pass None only when sqlite_node_ids contains active IDs from
+                ALL projects.
+
+        Raises:
+            ValueError: If project_uuid is provided as an empty/whitespace string.
+        """
+        scoped_project: Optional[str] = None
+        if project_uuid is not None:
+            scoped_project = str(project_uuid).strip()
+            if not scoped_project:
+                raise ValueError(
+                    "project_uuid cannot be empty; pass a valid UUID or None for global sync."
+                )
+
         if not self._ensure_connected():
             self._log_noop_warning()
             return []
 
+        scroll_filter = (
+            self._build_filter([scoped_project])
+            if scoped_project is not None
+            else None
+        )
+
         orphans: list[str] = []
         try:
-            # Scroll all points using Qdrant scroll API
+            # Scroll points using Qdrant scroll API (scoped by project_uuid when given)
             offset = None
             while True:
-                res, next_offset = self._client.scroll(
-                    collection_name=self._collection_name,
-                    limit=100,
-                    with_payload=True,
-                    offset=offset
-                )
+                scroll_kwargs: dict[str, Any] = {
+                    "collection_name": self._collection_name,
+                    "limit": 100,
+                    "with_payload": True,
+                    "offset": offset,
+                }
+                if scroll_filter is not None:
+                    scroll_kwargs["scroll_filter"] = scroll_filter
+
+                res, next_offset = self._client.scroll(**scroll_kwargs)
                 for point in res:
                     payload = point.payload or {}
+                    if scoped_project is not None and payload.get("project_uuid") != scoped_project:
+                        continue
                     node_id = payload.get("node_id")
-                    if node_id is None or int(node_id) not in sqlite_node_ids:
+                    if node_id is None:
+                        orphans.append(str(point.id))
+                        continue
+                    try:
+                        parsed_node_id = int(node_id)
+                    except (TypeError, ValueError):
+                        orphans.append(str(point.id))
+                        continue
+                    if parsed_node_id not in sqlite_node_ids:
                         orphans.append(str(point.id))
                 if not next_offset:
                     break

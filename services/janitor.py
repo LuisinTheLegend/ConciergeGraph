@@ -26,6 +26,7 @@ Idle-Lock:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
@@ -344,16 +345,65 @@ class JanitorService:
     # STEP 2: Atomic Sync (Reconciliation Loop)
     # ===================================================================
 
+    def _verify_project_sync(self, project_uuid: str, valid_ids: set[int]) -> list[str]:
+        """Runs verify_sync scoped to project_uuid, with safe fallback for legacy backends."""
+        verify_fn = self._vector.verify_sync
+        supports_project_scope = False
+        try:
+            params = inspect.signature(verify_fn).parameters
+            supports_project_scope = "project_uuid" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports_project_scope = False
+
+        if supports_project_scope:
+            return verify_fn(valid_ids, project_uuid=project_uuid)
+
+        logger.warning(
+            "Vector backend verify_sync() lacks project_uuid parameter; "
+            "computing global active node IDs to prevent cross-project deletion."
+        )
+        global_valid_ids: set[int] = set(valid_ids)
+        if hasattr(self._store, "list_projects"):
+            for project in self._store.list_projects():
+                puuid = project.get("uuid")
+                if not puuid or puuid == project_uuid:
+                    continue
+                other_nodes = self._store.get_nodes_by_project(puuid, status="ACTIVE")
+                global_valid_ids.update(n["id"] for n in other_nodes)
+        return verify_fn(global_valid_ids)
+
+    def sync_project_vectors(
+        self,
+        project_uuid: str,
+        report: Optional[MaintenanceReport] = None,
+    ) -> MaintenanceReport:
+        """Reconciles orphan and missing vectors strictly for a single project."""
+        active_report = (
+            report
+            if report is not None
+            else MaintenanceReport(
+                timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                project_uuid=project_uuid,
+            )
+        )
+        if not active_report.project_uuid:
+            active_report.project_uuid = project_uuid
+        active_report.orphan_vectors_removed = self._sync_vectors(
+            project_uuid, active_report
+        )
+        return active_report
+
     def _sync_vectors(self, project_uuid: str, report: MaintenanceReport) -> int:
         """Detects/removes orphan vectors and auto-generates missing vectors on the active backend."""
         try:
-            # Collect active nodes with content from SQLite
+            # Collect active nodes from SQLite for this project
             nodes = self._store.get_nodes_by_project(project_uuid, status="ACTIVE")
-            nodes_with_content = [n for n in nodes if n.get("content")]
             valid_ids: set[int] = {n["id"] for n in nodes}
 
-            # 1. Remove orphan vectors
-            orphans = self._vector.verify_sync(valid_ids)
+            # 1. Remove orphan vectors scoped strictly to project_uuid
+            orphans = self._verify_project_sync(project_uuid, valid_ids)
             removed = 0
             if orphans:
                 removed = self._vector.delete_batch(orphans)

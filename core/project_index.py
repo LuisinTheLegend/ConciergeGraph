@@ -127,9 +127,22 @@ class ProjectIndex:
     # ===================================================================
 
     @staticmethod
-    def _is_restricted(project: dict) -> bool:
+    def _normalize_privacy_level(project: dict) -> str:
+        """Returns normalized privacy_level ('PUBLIC', 'INTERNAL', or 'RESTRICTED')."""
+        raw = str(project.get("privacy_level") or "PUBLIC").strip().upper()
+        if raw in ("PUBLIC", "INTERNAL", "RESTRICTED"):
+            return raw
+        return "RESTRICTED"
+
+    @classmethod
+    def _is_restricted(cls, project: dict) -> bool:
         """Returns True when a project's privacy_level is RESTRICTED."""
-        return str(project.get("privacy_level") or "PUBLIC").strip().upper() == "RESTRICTED"
+        return cls._normalize_privacy_level(project) == "RESTRICTED"
+
+    @classmethod
+    def _is_internal(cls, project: dict) -> bool:
+        """Returns True when a project's privacy_level is INTERNAL."""
+        return cls._normalize_privacy_level(project) == "INTERNAL"
 
     def resolve_scoped_uuids(
         self,
@@ -140,24 +153,33 @@ class ProjectIndex:
     ) -> list[str]:
         """Resolves the list of project_uuids for Strict Scoping.
 
+        Privacy matrix:
+            - PUBLIC: visible in direct search, same `primary_wing`, explicit
+              `reference_wings`, and global `all_wings=True` searches.
+            - INTERNAL: blocked from external `all_wings=True` global discovery;
+              visible only in direct self search, same `primary_wing` as the anchor,
+              or when explicitly linked via `reference_wings` (`include_references=True`).
+            - RESTRICTED: strictly isolated — visible only when targeted directly
+              as the anchor project. Never exposed to peers, references, or `all_wings=True`.
+
         Rules:
             1. Anchor project (`project_uuid`) is always included when provided
-               and registered (even if RESTRICTED).
+               and registered (regardless of `privacy_level`).
             2. Default (`all_wings=False`, `include_wing_peers=False`): strict
                per-project isolation — never leaks peers sharing `primary_wing`.
-               - If `include_references=True`, includes projects whose
-                 `primary_wing` is in the anchor's explicit `reference_wings`
-                 and whose `privacy_level != 'RESTRICTED'`.
-               - If `include_wing_peers=True`, includes peers sharing the same
-                 `primary_wing` whose `privacy_level != 'RESTRICTED'`.
-            3. `all_wings=True`: includes anchor + all other projects whose
-               `privacy_level != 'RESTRICTED'`. RESTRICTED projects are never
-               exposed to searches originating from another project.
+               - If `include_references=True`, includes PUBLIC/INTERNAL projects
+                 whose `primary_wing` is in the anchor's explicit `reference_wings`.
+               - If `include_wing_peers=True`, includes PUBLIC/INTERNAL peers
+                 sharing the same `primary_wing`.
+            3. `all_wings=True`: includes anchor + all PUBLIC projects across all
+               wings + INTERNAL projects only when in the anchor's `primary_wing`
+               or (when `include_references=True`) in the anchor's `reference_wings`.
+               Unanchored (`project_uuid=""`) returns PUBLIC projects only.
 
         Args:
             project_uuid: Anchor project UUID (may be empty when `all_wings=True`).
             include_references: Include explicit Reference Wings.
-            all_wings: Include all non-RESTRICTED projects across all wings.
+            all_wings: Include PUBLIC projects across all wings (plus authorized INTERNAL).
             include_wing_peers: Opt-in to include non-RESTRICTED peers in the
                 same `primary_wing` (used by `find_similar_projects`).
 
@@ -169,15 +191,34 @@ class ProjectIndex:
         if all_wings:
             scoped: list[str] = []
             seen: set[str] = set()
+            anchor_project: Optional[dict] = None
             if project_uuid:
                 for p in all_projects:
                     if p["uuid"] == project_uuid:
+                        anchor_project = p
                         scoped.append(project_uuid)
                         seen.add(project_uuid)
                         break
+
+            allowed_internal_wings: set[str] = set()
+            if anchor_project is not None:
+                allowed_internal_wings.add(
+                    anchor_project.get("primary_wing", self._config.default_wing)
+                )
+                if include_references:
+                    allowed_internal_wings.update(self.get_reference_wings(project_uuid))
+
             for p in all_projects:
                 uid = p["uuid"]
-                if uid in seen or self._is_restricted(p):
+                if uid in seen:
+                    continue
+                privacy = self._normalize_privacy_level(p)
+                if privacy == "RESTRICTED":
+                    continue
+                if (
+                    privacy == "INTERNAL"
+                    and p.get("primary_wing", self._config.default_wing) not in allowed_internal_wings
+                ):
                     continue
                 scoped.append(uid)
                 seen.add(uid)

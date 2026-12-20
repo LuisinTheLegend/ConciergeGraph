@@ -53,6 +53,18 @@ from services import JanitorService
 
 logger = logging.getLogger("grafo-concierge.mcp")
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_host(host: Optional[str]) -> bool:
+    """Returns True only for explicit loopback hosts (127.0.0.1, localhost, ::1)."""
+    if host is None:
+        return False
+    normalized = str(host).strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1].strip()
+    return normalized in _LOOPBACK_HOSTS
+
 
 def _get_version() -> str:
     """Resolve package version dynamically via core.version."""
@@ -160,6 +172,7 @@ class GrafoConciergeServer:
 
         # Read environment variables for host and port (if any)
         host = os.environ.get("GRAFO_HOST", "127.0.0.1")
+        self._host: str = host
         try:
             port = int(os.environ.get("GRAFO_PORT", "8000"))
         except ValueError:
@@ -204,6 +217,7 @@ class GrafoConciergeServer:
         # Enables CORS and optional API Key Authentication on Starlette sse_app
         original_sse_app = self._mcp.sse_app
         def custom_sse_app(*args, **kwargs):
+            api_key = self._validate_sse_security()
             app = original_sse_app(*args, **kwargs)
             from starlette.middleware.cors import CORSMiddleware
             from starlette.responses import JSONResponse
@@ -214,7 +228,6 @@ class GrafoConciergeServer:
             app.add_route("/health", health_check, methods=["GET", "HEAD"])
 
             cfg = getattr(self._gc, "config", None)
-            api_key = (getattr(cfg, "api_key", None) if cfg else None) or os.environ.get("GRAFO_API_KEY")
             cors_origins_env = os.environ.get("GRAFO_CORS_ORIGINS")
             if cors_origins_env:
                 origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
@@ -224,10 +237,10 @@ class GrafoConciergeServer:
                 origins = ["*"]
 
             # 1. API Key Authentication Pure ASGI Middleware (if configured)
-            if api_key and str(api_key).strip():
+            if api_key:
                 from starlette.datastructures import Headers
 
-                expected_key = str(api_key).strip()
+                expected_key = api_key
 
                 class _BearerAuthASGIMiddleware:
                     def __init__(self, inner_app):
@@ -1971,6 +1984,32 @@ class GrafoConciergeServer:
     # RUN — Server initialization
     # ===================================================================
 
+    def _resolve_sse_api_key(self) -> str:
+        """Resolves non-empty SSE API key from config or GRAFO_API_KEY env var."""
+        cfg = getattr(self._gc, "config", None)
+        cfg_key = getattr(cfg, "api_key", None) if cfg is not None else None
+        if isinstance(cfg_key, str) and cfg_key.strip():
+            return cfg_key.strip()
+        env_key = os.environ.get("GRAFO_API_KEY")
+        if isinstance(env_key, str) and env_key.strip():
+            return env_key.strip()
+        return ""
+
+    def _validate_sse_security(self) -> str:
+        """Enforces fail-closed SSE startup outside loopback when GRAFO_API_KEY is unset."""
+        settings = getattr(self._mcp, "settings", None)
+        host = getattr(settings, "host", None)
+        if not isinstance(host, str):
+            host = self._host
+        api_key = self._resolve_sse_api_key()
+        if not _is_loopback_host(host) and not api_key:
+            raise RuntimeError(
+                f"Refusing to start SSE transport on non-loopback GRAFO_HOST={host!r} "
+                "without GRAFO_API_KEY configured. Set a non-empty GRAFO_API_KEY "
+                "or bind GRAFO_HOST to a loopback address (127.0.0.1, localhost, ::1)."
+            )
+        return api_key
+
     def run(self, transport: str = "stdio") -> None:
         """Starts the MCP server.
 
@@ -1978,6 +2017,8 @@ class GrafoConciergeServer:
             transport: Transport type ('stdio' or 'sse').
         """
         import asyncio
+        if transport == "sse":
+            self._validate_sse_security()
         logger.info("Starting Grafo Concierge MCP Server (transport=%s)...", transport)
 
         async def _run_server():

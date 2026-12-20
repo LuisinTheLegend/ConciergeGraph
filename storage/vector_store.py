@@ -570,21 +570,39 @@ class ChromaVectorStore(BaseVectorBackend):
     # RECONCILIATION LOOP — verify_sync
     # ===================================================================
 
-    def verify_sync(self, sqlite_node_ids: set[int]) -> list[str]:
+    def verify_sync(
+        self,
+        sqlite_node_ids: set[int],
+        project_uuid: Optional[str] = None,
+    ) -> list[str]:
         """Detects orphan vectors by comparing with the valid SQLite IDs.
 
         Paged flow (OOM protection):
-            1. Gets only doc_ids from ChromaDB (without heavy metadata).
+            1. Gets only doc_ids from ChromaDB (scoped to project_uuid when given).
             2. Iterates in batches of BATCH_SIZE, loading metadata per slice.
             3. Compares node_id of each batch with sqlite_node_ids.
             4. Accumulates doc_ids whose node_id does NOT exist in SQLite.
 
         Args:
             sqlite_node_ids: Set of valid node_ids in SQLite.
+            project_uuid: Optional project UUID to strictly scope the scan.
+                Pass None only when sqlite_node_ids contains active IDs from
+                ALL projects.
 
         Returns:
             List of orphan doc_ids (exist in vector but not in SQLite).
+
+        Raises:
+            ValueError: If project_uuid is provided as an empty/whitespace string.
         """
+        scoped_project: Optional[str] = None
+        if project_uuid is not None:
+            scoped_project = str(project_uuid).strip()
+            if not scoped_project:
+                raise ValueError(
+                    "project_uuid cannot be empty; pass a valid UUID or None for global sync."
+                )
+
         if not self._available:
             return []
 
@@ -592,7 +610,13 @@ class ChromaVectorStore(BaseVectorBackend):
 
         try:
             # Phase 1: get only IDs (without heavy metadata in RAM)
-            id_data = self._collection.get(include=[])
+            if scoped_project is not None:
+                id_data = self._collection.get(
+                    where={"project_uuid": scoped_project},
+                    include=[],
+                )
+            else:
+                id_data = self._collection.get(include=[])
             all_ids = id_data.get("ids", [])
 
             if not all_ids:
@@ -610,13 +634,22 @@ class ChromaVectorStore(BaseVectorBackend):
                 batch_doc_ids = batch_data.get("ids", batch_ids)
 
                 for doc_id, meta in zip(batch_doc_ids, batch_metas):
-                    node_id = meta.get("node_id") if meta else None
+                    meta = meta or {}
+                    if scoped_project is not None and meta.get("project_uuid") != scoped_project:
+                        continue
+                    node_id = meta.get("node_id")
                     if node_id is None:
                         # Metadata corrupted — consider orphan
                         orphans.append(doc_id)
                         continue
 
-                    if int(node_id) not in sqlite_node_ids:
+                    try:
+                        parsed_node_id = int(node_id)
+                    except (TypeError, ValueError):
+                        orphans.append(doc_id)
+                        continue
+
+                    if parsed_node_id not in sqlite_node_ids:
                         orphans.append(doc_id)
 
         except Exception as e:
