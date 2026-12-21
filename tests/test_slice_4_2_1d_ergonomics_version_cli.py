@@ -207,8 +207,8 @@ def test_t1_concierge_load_batch_and_enriched_edges(
         assert single_res["node"]["id"] == node_a
         assert len(single_res["edges_out"]) == 1
         assert len(single_res["edges_in"]) == 1
-        assert single_res["node"]["edges_out"] == single_res["edges_out"]
-        assert single_res["node"]["edges_in"] == single_res["edges_in"]
+        assert "edges_out" not in single_res["node"]
+        assert "edges_in" not in single_res["node"]
 
         out_edge = single_res["edges_out"][0]
         assert out_edge["source_id"] == node_a

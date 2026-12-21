@@ -20,7 +20,7 @@ import json
 import logging
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
@@ -630,8 +630,31 @@ class SqliteStore:
 
     def touch_node_commit(self, node_id: int) -> None:
         """Updates last_commit_at to now (used in commit_memory)."""
-        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         self.update_node(node_id, last_commit_at=now)
+
+    def touch_nodes_accessed_batch(self, node_ids: list[int]) -> int:
+        """Updates last_accessed for multiple nodes in a single serialized write."""
+        if not node_ids:
+            return 0
+        unique_ids = list(dict.fromkeys(int(nid) for nid in node_ids))
+        if not unique_ids:
+            return 0
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+        def _do(conn: sqlite3.Connection, ts: str, ids: list[int]) -> int:
+            total = 0
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"UPDATE nodes SET last_accessed = ? WHERE id IN ({placeholders})",
+                    (ts, *chunk),
+                )
+                total += max(0, int(cur.rowcount))
+            return total
+
+        return self._conn_mgr.write(_do, now, unique_ids)
 
     def update_nodes_file_hash_bulk(self, updates: list[tuple[int, str]]) -> int:
         """Updates file_hash of multiple nodes in a single transaction.

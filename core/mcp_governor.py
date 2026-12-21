@@ -35,10 +35,83 @@ class MCPToolGovernor:
         "MAINTENANCE": 2,
     }
 
+    # Static tool classification catalog (31 live MCP tools: 18 READ_ONLY, 11 LOCAL_MUTATION, 2 DANGEROUS)
+    _BASE_TOOL_CLASSIFICATION: Dict[str, str] = {
+        # READ_ONLY (18)
+        "get_full_topology": "READ_ONLY",
+        "get_trajectories": "READ_ONLY",
+        "find_similar": "READ_ONLY",
+        "concierge_search": "READ_ONLY",
+        "concierge_wakeup": "READ_ONLY",
+        "concierge_resume": "READ_ONLY",
+        "concierge_load": "READ_ONLY",
+        "concierge_status": "READ_ONLY",
+        "concierge_list_facts": "READ_ONLY",
+        "concierge_get_memory": "READ_ONLY",
+        "concierge_list_projects": "READ_ONLY",
+        "search_symbols": "READ_ONLY",
+        "get_implementations": "READ_ONLY",
+        "get_callers": "READ_ONLY",
+        "count_embeddings": "READ_ONLY",
+        "concierge_get_call_chain": "READ_ONLY",
+        "agent_get_checkpoint": "READ_ONLY",
+        "agent_list_checkpoints": "READ_ONLY",
+
+        # LOCAL_MUTATION (11)
+        "concierge_set_state": "LOCAL_MUTATION",
+        "agent_save_checkpoint": "LOCAL_MUTATION",
+        "concierge_register": "LOCAL_MUTATION",
+        "concierge_mine": "LOCAL_MUTATION",
+        "concierge_commit": "LOCAL_MUTATION",
+        "concierge_store_fact": "LOCAL_MUTATION",
+        "concierge_set_memory": "LOCAL_MUTATION",
+        "concierge_feedback": "LOCAL_MUTATION",
+        "add_reference_wing": "LOCAL_MUTATION",
+        "remove_reference_wing": "LOCAL_MUTATION",
+        "update_project": "LOCAL_MUTATION",
+
+        # DANGEROUS (2)
+        "reset_collection": "DANGEROUS",
+        "delete_project": "DANGEROUS",
+    }
+
+    _BRAIN_PROFILE_TOOLS: frozenset[str] = frozenset({
+        # READ_ONLY (6)
+        "concierge_wakeup",
+        "concierge_search",
+        "concierge_load",
+        "concierge_list_projects",
+        "concierge_list_facts",
+        "concierge_get_memory",
+        # LOCAL_MUTATION (6)
+        "concierge_register",
+        "concierge_commit",
+        "concierge_store_fact",
+        "concierge_set_memory",
+        "concierge_feedback",
+        "update_project",
+    })
+
+    _CODE_PROFILE_TOOLS: frozenset[str] = _BRAIN_PROFILE_TOOLS | frozenset({
+        "concierge_mine",
+        "search_symbols",
+        "get_callers",
+        "get_implementations",
+        "concierge_get_call_chain",
+        "concierge_status",
+    })
+
+    TOOL_PROFILES: Dict[str, frozenset[str]] = {
+        "full": frozenset(_BASE_TOOL_CLASSIFICATION.keys()),
+        "brain": _BRAIN_PROFILE_TOOLS,
+        "code": _CODE_PROFILE_TOOLS,
+    }
+
     def __init__(
         self,
         default_state: Optional[str] = None,
         max_state: Optional[str] = None,
+        tool_profile: Optional[str] = None,
     ):
         import os
 
@@ -88,48 +161,24 @@ class MCPToolGovernor:
             )
         self.max_state = resolved_max
 
+        if tool_profile is not None:
+            resolved_profile = tool_profile.strip().lower() or "full"
+        else:
+            resolved_profile = os.environ.get("GRAFO_TOOL_PROFILE", "").strip().lower() or "full"
+
+        if resolved_profile not in self.TOOL_PROFILES:
+            raise ValueError(
+                f"Invalid GRAFO_TOOL_PROFILE/tool_profile '{resolved_profile}'. "
+                f"Expected one of {sorted(self.TOOL_PROFILES)}."
+            )
+        self.tool_profile: str = resolved_profile
+        self._active_profile_tools: frozenset[str] = self.TOOL_PROFILES[resolved_profile]
+
         # Active session state dict: {session_id: current_fsm_state}
         self.sessions_state: Dict[str, str] = {}
 
         # Static tool classification catalog (31 live MCP tools: 18 READ_ONLY, 11 LOCAL_MUTATION, 2 DANGEROUS)
-        self.TOOL_CLASSIFICATION: Dict[str, str] = {
-            # READ_ONLY (18)
-            "get_full_topology": "READ_ONLY",
-            "get_trajectories": "READ_ONLY",
-            "find_similar": "READ_ONLY",
-            "concierge_search": "READ_ONLY",
-            "concierge_wakeup": "READ_ONLY",
-            "concierge_resume": "READ_ONLY",
-            "concierge_load": "READ_ONLY",
-            "concierge_status": "READ_ONLY",
-            "concierge_list_facts": "READ_ONLY",
-            "concierge_get_memory": "READ_ONLY",
-            "concierge_list_projects": "READ_ONLY",
-            "search_symbols": "READ_ONLY",
-            "get_implementations": "READ_ONLY",
-            "get_callers": "READ_ONLY",
-            "count_embeddings": "READ_ONLY",
-            "concierge_get_call_chain": "READ_ONLY",
-            "agent_get_checkpoint": "READ_ONLY",
-            "agent_list_checkpoints": "READ_ONLY",
-
-            # LOCAL_MUTATION (11)
-            "concierge_set_state": "LOCAL_MUTATION",
-            "agent_save_checkpoint": "LOCAL_MUTATION",
-            "concierge_register": "LOCAL_MUTATION",
-            "concierge_mine": "LOCAL_MUTATION",
-            "concierge_commit": "LOCAL_MUTATION",
-            "concierge_store_fact": "LOCAL_MUTATION",
-            "concierge_set_memory": "LOCAL_MUTATION",
-            "concierge_feedback": "LOCAL_MUTATION",
-            "add_reference_wing": "LOCAL_MUTATION",
-            "remove_reference_wing": "LOCAL_MUTATION",
-            "update_project": "LOCAL_MUTATION",
-
-            # DANGEROUS (2)
-            "reset_collection": "DANGEROUS",
-            "delete_project": "DANGEROUS",
-        }
+        self.TOOL_CLASSIFICATION: Dict[str, str] = dict(self._BASE_TOOL_CLASSIFICATION)
 
     def set_session_state(self, session_id: str, state_name: str) -> None:
         """Sets active operational state for a session within the max_state privilege ceiling."""
@@ -176,6 +225,9 @@ class MCPToolGovernor:
             if not tool_name:
                 continue
 
+            if tool_name not in self._active_profile_tools:
+                continue
+
             category = self.TOOL_CLASSIFICATION.get(tool_name, "DANGEROUS")
 
             if category in rules["allowed_categories"] or tool_name in rules["allowed_tools"]:
@@ -191,6 +243,13 @@ class MCPToolGovernor:
         current_state = self.get_session_state(session_id)
         rules = self.TOOL_DISCLOSURE_MATRIX[current_state]
         category = self.TOOL_CLASSIFICATION.get(tool_name, "DANGEROUS")
+
+        if tool_name not in self._active_profile_tools:
+            raise SecurityException(
+                f"Access denied: tool '{tool_name}' (category '{category}') "
+                f"is blocked by active tool profile '{self.tool_profile}' "
+                f"(GRAFO_TOOL_PROFILE={self.tool_profile})."
+            )
 
         if category in rules["allowed_categories"] or tool_name in rules["allowed_tools"]:
             return True

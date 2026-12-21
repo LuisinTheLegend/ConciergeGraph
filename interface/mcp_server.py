@@ -84,13 +84,12 @@ governor = None          # type: ignore[assignment]
 _gc = None               # type: ignore[assignment]
 
 _MCP_INSTRUCTIONS: str = (
-    "Grafo Concierge — Persistent Code & Memory Graph workflow:\n"
-    "1. Preflight: before first mining a new project, run concierge_mine(dry_run=True) and add .conciergeignore if noisy (tests, vendored libs, generated files).\n"
-    "2. Session start: call concierge_wakeup (accepts project UUID or folder_name) to restore Context Compass, ast_skeleton, commits, semantic facts, and core_memory.\n"
-    "3. Investigation: call concierge_search (use node_types=['CLASS','FUNCTION','METHOD'] to target code) and concierge_load(node_id or node_ids=[...], max 20) before reading files.\n"
-    "4. Durable memory: save architectural decisions with concierge_store_fact(scope_type='project', ...) and permanent rules with concierge_set_memory.\n"
-    "5. Wrap-up: close milestones with concierge_commit (provide phase, updated_pointers, and optional node_summaries for $0 write-back).\n"
-    "6. Governance: starts in PLANNING (read-only); mutations require EXECUTION and destructive tools (delete_project, reset_collection) require MAINTENANCE via GRAFO_DEFAULT_STATE."
+    "Grafo Concierge — Persistent Code & Memory Graph:\n"
+    "1. Start: call concierge_wakeup(project_uuid or omit for global) to load compass, memory, facts & commits.\n"
+    "2. Mine: run concierge_mine(dry_run=True) first; add .conciergeignore if noisy.\n"
+    "3. Explore: use concierge_search (node_types=['CLASS','FUNCTION','METHOD']) & concierge_load(node_id/node_ids) before reading files.\n"
+    "4. Persist: save facts via concierge_store_fact(scope_type='project'), rules via concierge_set_memory, milestones via concierge_commit.\n"
+    "5. Governance: PLANNING (read-only) default; EXECUTION (mutations) & MAINTENANCE (destructive) via GRAFO_DEFAULT_STATE."
 )
 
 
@@ -318,11 +317,18 @@ class GrafoConciergeServer:
         # Registers the tools
         self._register_tools()
 
+        # Thin redundant Pydantic JSON Schema metadata (e.g. "title") without altering contracts
+        self._thin_tool_schemas()
+
         # SDD-21: Configures tool governance and progressive disclosure
         self._setup_tool_governance()
 
         tool_count = len(self._mcp._tool_manager.list_tools())
-        logger.info("GrafoConciergeServer initialized — %d tools registered.", tool_count)
+        logger.info(
+            "GrafoConciergeServer initialized — %d tools registered (profile=%s).",
+            tool_count,
+            getattr(self._governor, "tool_profile", "full"),
+        )
 
     @property
     def mcp(self) -> FastMCP:
@@ -410,6 +416,34 @@ class GrafoConciergeServer:
             return env_tok
         return self._fallback_owner_token
 
+    @staticmethod
+    def _strip_schema_titles(schema: Any, *, _in_properties_map: bool = False) -> Any:
+        """Recursively removes redundant JSON Schema 'title' keys without altering parameter names."""
+        if isinstance(schema, list):
+            return [GrafoConciergeServer._strip_schema_titles(item) for item in schema]
+        if not isinstance(schema, dict):
+            return schema
+        if _in_properties_map:
+            return {
+                k: GrafoConciergeServer._strip_schema_titles(v)
+                for k, v in schema.items()
+            }
+        cleaned: dict[str, Any] = {}
+        for k, v in schema.items():
+            if k == "title":
+                continue
+            if k == "properties" and isinstance(v, dict):
+                cleaned[k] = GrafoConciergeServer._strip_schema_titles(v, _in_properties_map=True)
+            else:
+                cleaned[k] = GrafoConciergeServer._strip_schema_titles(v)
+        return cleaned
+
+    def _thin_tool_schemas(self) -> None:
+        """Strips redundant 'title' metadata from all registered FastMCP tool parameter schemas."""
+        for tool in self._mcp._tool_manager.list_tools():
+            if isinstance(getattr(tool, "parameters", None), dict):
+                tool.parameters = self._strip_schema_titles(tool.parameters)
+
     def _setup_tool_governance(self) -> None:
         """Configures FastMCP listing and execution interceptors under MCPToolGovernor."""
         from core.mcp_governor import SecurityException
@@ -464,9 +498,7 @@ class GrafoConciergeServer:
         # --- concierge_register ---
         @self._mcp.tool(
             name="concierge_register",
-            description=(
-                "Registers a new project and defines Privacy Level."
-            ),
+            description="Register project with wing and privacy_level.",
         )
         def concierge_register(
             project_path: str,
@@ -474,42 +506,24 @@ class GrafoConciergeServer:
             privacy_level: str = "PUBLIC",
             summary: Optional[str] = None,
         ) -> dict:
-            """Registers a new project in Grafo Concierge.
-
-            Args:
-                project_path: Path or directory name of the project.
-                wing: Main wing (Primary Wing). Default: "geral".
-                privacy_level: Privacy level (PUBLIC, INTERNAL, RESTRICTED).
-                summary: Optional description.
-
-            Returns:
-                Dictionary with the generated UUID and status.
-            """
+            """Register a project."""
             return server._handle_register(project_path, wing, privacy_level, summary)
 
         # --- concierge_list_projects ---
         @self._mcp.tool(
             name="concierge_list_projects",
-            description=(
-                "Returns the list of all registered projects in Grafo Concierge, "
-                "mapping Project Name -> UUID and Update Date."
-            ),
+            description="List projects (folder_name -> UUID, updated_at).",
         )
         def concierge_list_projects() -> dict:
-            """Returns all Name -> UUID matches of the projects."""
+            """List registered projects."""
             return server._handle_list_projects()
 
         # --- concierge_mine ---
         @self._mcp.tool(
             name="concierge_mine",
             description=(
-                "Ingests a project from the filesystem into the Memory Graph using a "
-                "100% local and deterministic pipeline by default (summarize=False). "
-                "Pass dry_run=True for a fast, 100% read-only preflight inventory and "
-                ".conciergeignore suggestions before indexing. Otherwise crawls, parses "
-                "AST/semantic chunks into SQLite + FTS5, and persists embeddings in "
-                "resumable batches to ChromaDB within time_budget_seconds (default 90.0s). "
-                "If status == 'partial', call concierge_mine again to resume."
+                "Ingest project locally into SQLite+FTS5 & ChromaDB (summarize=False). "
+                "Use dry_run=True for read-only preflight; re-call if status='partial'."
             ),
         )
         def concierge_mine(
@@ -520,19 +534,7 @@ class GrafoConciergeServer:
             summarize: bool = False,
             dry_run: bool = False,
         ) -> dict:
-            """Ingests a project in the Memory Graph (or runs a read-only preflight when dry_run=True).
-
-            Args:
-                path: Absolute path of the directory to ingest.
-                project_identifier: Readable name of the project or its UUID.
-                auto_tag: If True, extracts tags automatically from files.
-                time_budget_seconds: Time budget in seconds for batched embedding/repair (default 90.0).
-                summarize: If True, runs LLM L0 summarization during ingestion (default False).
-                dry_run: If True, runs a read-only preflight without writing to SQLite/ChromaDB (default False).
-
-            Returns:
-                Dictionary with ingestion or preflight report (MCP-compatible).
-            """
+            """Ingest a project or run a read-only preflight."""
             return server._handle_mine(
                 path,
                 project_identifier,
@@ -546,10 +548,8 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_search",
             description=(
-                "Call before reading multiple files to run a hybrid search in the Memory Graph "
-                "combining vector similarity (cosine), frequency (FTS5/BM25), and graph signals "
-                "(recency, centrality). Use node_types (e.g., ['CLASS', 'FUNCTION', 'METHOD']) "
-                "to focus on code symbols."
+                "Call before reading multiple files: hybrid vector+FTS5+graph search; "
+                "filter via node_types."
             ),
         )
         def concierge_search(
@@ -561,21 +561,7 @@ class GrafoConciergeServer:
             all_wings: bool = False,
             node_types: Optional[list[str]] = None,
         ) -> dict:
-            """Hybrid search in the Memory Graph.
-
-            Args:
-                query: Natural language query text.
-                project_identifier: UUID or name of the project for Strict Scoping.
-                                   Optional when all_wings=True.
-                top_k: Maximum number of results (default: 10).
-                node_type: Optional single filter for node type (FACT, CLASS, FUNCTION, etc.).
-                include_references: Include Reference Wings in scope.
-                all_wings: Search in all wings (ignores Strict Scoping).
-                node_types: Optional list of node types (e.g., ['CLASS', 'FUNCTION', 'METHOD']).
-
-            Returns:
-                Dictionary with ranked results and metadata.
-            """
+            """Hybrid search in the Memory Graph."""
             return server._handle_search(
                 query, project_identifier, top_k, node_type,
                 include_references, all_wings, node_types,
@@ -585,9 +571,8 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_commit",
             description=(
-                "Call after completing a task or milestone to register consolidated changes "
-                "in the Memory Graph. Writes to the commit_log table, updates recency "
-                "of affected nodes, and optionally persists 1-line architectural node_summaries ($0 write-back)."
+                "Call after completing a task: log changes, hand-offs "
+                "(decisions/discarded/next_steps), optional node_summaries."
             ),
         )
         def concierge_commit(
@@ -602,23 +587,7 @@ class GrafoConciergeServer:
             discarded: Optional[list[str]] = None,
             next_steps: Optional[list[str]] = None,
         ) -> dict:
-            """Registers an audited memory commit (with optional cross-chat hand-off).
-
-            Args:
-                project_uuid: Project UUID or folder_name.
-                phase: Current phase (e.g., "planning", "build", "review", "done").
-                technical_changes: Description of the technical changes.
-                updated_pointers: Optional list of updated pointers (required for code projects without hand-off fields).
-                node_ids: IDs of the affected nodes (updates recency).
-                node_summaries: Optional map of file path, node label, or numeric node ID (e.g., {"core/middleware.py": "Facade...", "1438": "Auth handler"}) to concise 1-line architectural summary for $0 write-back.
-                source_client: Optional originating client name (e.g., "claude-desktop", "cursor", "antigravity", "codex").
-                decisions: Optional list of architectural/conceptual decisions made.
-                discarded: Optional list of rejected/discarded approaches.
-                next_steps: Optional list of concrete next steps for hand-off.
-
-            Returns:
-                Dictionary with commit ID, status, summaries_updated count, and unmatched_keys.
-            """
+            """Register an audited memory commit."""
             return server._handle_commit(
                 project_uuid,
                 phase,
@@ -635,19 +604,12 @@ class GrafoConciergeServer:
         # --- concierge_set_state ---
         @self._mcp.tool(
             name="concierge_set_state",
-            description=(
-                "Transitions agent operational state in MCPToolGovernor within configured "
-                "privilege bounds for the active transport session."
-            ),
+            description="Transition session governance state (PLANNING/EXECUTION/MAINTENANCE) within max_state.",
         )
         def concierge_set_state(
             state_name: str,
         ) -> dict:
-            """Transitions active transport session operational state.
-
-            Args:
-                state_name: Target state (e.g. PLANNING, EXECUTION, MAINTENANCE).
-            """
+            """Transition active session state."""
             active_sid = server._resolve_transport_session_id()
             upper_state = state_name.upper()
             server._governor.set_session_state(active_sid, upper_state)
@@ -661,11 +623,8 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_wakeup",
             description=(
-                "Call at the start of every session to reactivate cross-chat consciousness. "
-                "When project_uuid is omitted, returns global ('user'/'default') memory and active projects. "
-                "When project_uuid (UUID or folder_name) is provided, returns Context Compass, Reference Wings, "
-                "latest commits/hand-offs, stats, project semantic facts & core memory, global_memory, "
-                "ast_skeleton, summarized_nodes, and optional privacy-safe focus_query matches within token_budget."
+                "Call at the start of every session. Omit project_uuid for global memory; "
+                "pass UUID/folder_name for project compass, facts, commits & skeleton."
             ),
         )
         def concierge_wakeup(
@@ -674,17 +633,7 @@ class GrafoConciergeServer:
             focus_query: Optional[str] = None,
             token_budget: int = 1500,
         ) -> dict:
-            """Agent consciousness reactivation (global-only or project-scoped).
-
-            Args:
-                project_uuid: Optional project UUID or folder_name. Omit for global cross-chat wakeup.
-                include_global: Include global ('user', 'default') memory in the payload (default True).
-                focus_query: Optional query for compact, privacy-safe hybrid matches.
-                token_budget: Target token budget (clamped to [200, 8000], default 1500).
-
-            Returns:
-                Dictionary with wakeup context and budget telemetry.
-            """
+            """Reactivate cross-chat context."""
             return server._handle_wakeup(
                 project_uuid=project_uuid,
                 include_global=include_global,
@@ -695,138 +644,71 @@ class GrafoConciergeServer:
         # --- concierge_resume ---
         @self._mcp.tool(
             name="concierge_resume",
-            description=(
-                "Returns the Context Compass (concise summary) of the project. "
-                "Accepts project UUID or folder_name. Ideal for system prompt injection."
-            ),
+            description="Return project Context Compass and stats (accepts UUID or folder_name).",
         )
         def concierge_resume(project_uuid: str) -> dict:
-            """Context Compass of the project.
-
-            Args:
-                project_uuid: Project UUID or folder_name.
-
-            Returns:
-                Dictionary with summary and basic statistics.
-            """
+            """Return project Context Compass."""
             return server._handle_resume(project_uuid)
 
         # --- concierge_load ---
         @self._mcp.tool(
             name="concierge_load",
-            description=(
-                "Loads complete node data on demand (Lazy Load) for a single node_id or "
-                "a batch of node_ids (max 20). Returns content, tags, metadata, and "
-                "enriched edges_out/edges_in (with target_label/target_node_type and "
-                "source_label/source_node_type)."
-            ),
+            description="Lazy-load full node + enriched edges_out/edges_in for node_id or batch node_ids (max 20).",
         )
         def concierge_load(
             node_id: Optional[int] = None,
             node_ids: Optional[list[int]] = None,
         ) -> dict:
-            """Loads one node or a batch of up to 20 nodes on demand.
-
-            Args:
-                node_id: Single node ID to load (backward-compatible single mode).
-                node_ids: Optional list of node IDs to load in batch (max 20 unique IDs).
-
-            Returns:
-                Dictionary with node/nodes and enriched edges_out/edges_in.
-            """
+            """Load one node or up to 20 nodes."""
             return server._handle_load(node_id=node_id, node_ids=node_ids)
 
         # --- concierge_status ---
         @self._mcp.tool(
             name="concierge_status",
-            description=(
-                "Returns health status of Grafo Concierge: "
-                "project statistics, active vector store (ChromaDB or Qdrant) health, "
-                "governance state, LLM status, and latest Janitor report."
-            ),
+            description="Return system health: SQLite stats, ChromaDB/Qdrant vector store, governance, LLM status, Janitor report.",
         )
         def concierge_status(
             project_uuid: Optional[str] = None,
         ) -> dict:
-            """System health status.
-
-            Args:
-                project_uuid: Project UUID or folder_name (optional). If omitted,
-                              returns global status.
-
-            Returns:
-                Dictionary with health metrics and statistics.
-            """
+            """Return system health status."""
             return server._handle_status(project_uuid)
 
         # --- search_symbols ---
         @self._mcp.tool(
             name="search_symbols",
-            description=(
-                "Performs fast search of symbol signatures (classes/functions) "
-                "in the FTS5 index of Grafo Concierge."
-            ),
+            description="Fast FTS5 search for code symbol signatures (classes/functions).",
         )
         def search_symbols(
             query: str,
             project_uuid: Optional[str] = None,
         ) -> dict:
-            """Searches code symbols by name in the FTS5 index.
-
-            Args:
-                query: Text or symbol name to search.
-                project_uuid: Project UUID or folder_name (optional).
-
-            Returns:
-                Dictionary with list of symbols and details.
-            """
+            """Search code symbols in FTS5."""
             return server._handle_search_symbols(query, project_uuid)
 
         # --- get_implementations ---
         @self._mcp.tool(
             name="get_implementations",
-            description=(
-                "Returns implementation (AST code block) corresponding to a symbol node."
-            ),
+            description="Return AST source code implementation for a symbol_id.",
         )
         def get_implementations(symbol_id: int) -> dict:
-            """Returns the implementation of a symbol node.
-
-            Args:
-                symbol_id: Numeric ID of the symbol node.
-
-            Returns:
-                Dictionary with the symbol implementation (code).
-            """
+            """Return symbol implementation."""
             return server._handle_get_implementations(symbol_id)
 
         # --- get_callers ---
         @self._mcp.tool(
             name="get_callers",
-            description=(
-                "Returns all callers of a symbol node by analyzing the Graph edges."
-            ),
+            description="Return active callers ('calls' edges) of a symbol_id.",
         )
         def get_callers(symbol_id: int) -> dict:
-            """Returns callers of a symbol.
-
-            Args:
-                symbol_id: Numeric ID of the symbol node.
-
-            Returns:
-                Dictionary with callers and relationship details.
-            """
+            """Return symbol callers."""
             return server._handle_get_callers(symbol_id)
 
         # --- concierge_store_fact ---
         @self._mcp.tool(
             name="concierge_store_fact",
             description=(
-                "Writes a semantic fact to the Memory Graph via SemanticExtractor or atomic supersession. "
-                "Accepted scope_type values: 'project' (keyed by project_uuid; "
-                "scope_id accepts UUID or folder_name and survives folder renames), "
-                "'user', 'session', 'agent', 'org'. Optionally pass supersedes_fact_id to atomically "
-                "invalidate an active fact in the same scope and replace it with the new statement."
+                "Store semantic fact for scope_type (project|user|session|agent|org); "
+                "optional supersedes_fact_id replaces active fact."
             ),
         )
         def concierge_store_fact(
@@ -835,17 +717,7 @@ class GrafoConciergeServer:
             fact_statement: str,
             supersedes_fact_id: Optional[int] = None,
         ) -> dict:
-            """Writes a semantic fact to the graph.
-
-            Args:
-                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
-                fact_statement: Fact/preference text to write.
-                supersedes_fact_id: Optional active fact ID in the same scope to atomically invalidate and replace.
-
-            Returns:
-                Dictionary with decisions made (and superseded_fact_id when provided).
-            """
+            """Store a semantic fact."""
             return server._handle_store_fact(
                 scope_type, scope_id, fact_statement, supersedes_fact_id=supersedes_fact_id
             )
@@ -853,39 +725,19 @@ class GrafoConciergeServer:
         # --- concierge_list_facts ---
         @self._mcp.tool(
             name="concierge_list_facts",
-            description=(
-                "Lists all active semantic facts for a given scope. "
-                "Accepted scope_type values: 'project' (scope_id accepts project UUID or folder_name), "
-                "'user', 'session', 'agent', 'org'. "
-                "IMPORTANT: Each fact object contains a stable 'id' field (the database primary key). "
-                "Always reference facts by this 'id' (e.g., 'Fact #<id>'). "
-                "Never use list position or sequential counting — IDs may have gaps due to "
-                "bi-temporal invalidation of superseded facts."
-            ),
+            description="List active facts for scope (project|user|session|agent|org). Reference facts by stable 'id'.",
         )
         def concierge_list_facts(
             scope_type: str,
             scope_id: str,
         ) -> dict:
-            """Lists active semantic facts for a scope.
-
-            Args:
-                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
-
-            Returns:
-                Dictionary with success, facts list, and count.
-            """
+            """List active semantic facts."""
             return server._handle_list_facts(scope_type, scope_id)
 
         # --- concierge_set_memory ---
         @self._mcp.tool(
             name="concierge_set_memory",
-            description=(
-                "Writes or updates a persistent core memory block (user_core_memory). "
-                "Accepted scope_type values: 'project' (scope_id accepts UUID or folder_name), "
-                "'user', 'session', 'agent', 'org'."
-            ),
+            description="Upsert persistent core memory block for scope (project|user|session|agent|org).",
         )
         def concierge_set_memory(
             scope_type: str,
@@ -893,119 +745,59 @@ class GrafoConciergeServer:
             block_label: str,
             content: str,
         ) -> dict:
-            """Writes a persistent core memory block.
-
-            Args:
-                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
-                block_label: Block label (e.g. 'preferred_language', 'persona_name').
-                content: Content to store in the block.
-
-            Returns:
-                Dictionary with success and memory_id of the record.
-            """
+            """Upsert a core memory block."""
             return server._handle_set_memory(scope_type, scope_id, block_label, content)
 
         # --- concierge_get_memory ---
         @self._mcp.tool(
             name="concierge_get_memory",
-            description=(
-                "Queries persistent core memory blocks. "
-                "Accepted scope_type values: 'project' (scope_id accepts UUID or folder_name), "
-                "'user', 'session', 'agent', 'org'. "
-                "If block_label is provided, returns only that block; otherwise returns all blocks of the scope."
-            ),
+            description="Read core memory block(s) for scope; omit block_label for all.",
         )
         def concierge_get_memory(
             scope_type: str,
             scope_id: str,
             block_label: Optional[str] = None,
         ) -> dict:
-            """Queries core memory blocks.
-
-            Args:
-                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
-                block_label: Specific label (optional). If absent, returns all.
-
-            Returns:
-                Dictionary with success and list of blocks.
-            """
+            """Read core memory blocks."""
             return server._handle_get_memory(scope_type, scope_id, block_label)
 
         # --- concierge_feedback ---
         @self._mcp.tool(
             name="concierge_feedback",
-            description=(
-                "Registers utility feedback on a semantic fact (semantic_fact). "
-                "Triggers Bayesian learning: increments utility_alpha (success) or "
-                "utility_beta (failure). Optionally set revoke=True to perform an auditable "
-                "bi-temporal soft-delete (sets t_invalid)."
-            ),
+            description="Record Bayesian feedback on fact_id; revoke=True soft-deletes (t_invalid).",
         )
         def concierge_feedback(
             fact_id: int,
             was_useful: bool,
             revoke: bool = False,
         ) -> dict:
-            """Registers utility feedback (and optional revocation) of a semantic fact.
-
-            Args:
-                fact_id: ID of the semantic_fact to evaluate (id field returned by concierge_store_fact).
-                was_useful: True if the fact was useful in the response, False otherwise.
-                revoke: If True, invalidates (soft-deletes) the fact by setting t_invalid.
-
-            Returns:
-                Dictionary with success, fact_id, was_useful, revoked, and message.
-            """
+            """Record fact feedback or revoke."""
             return server._handle_feedback(fact_id, was_useful, revoke=revoke)
 
         # --- get_full_topology ---
         @self._mcp.tool(
             name="get_full_topology",
-            description=(
-                "Returns the complete topology of nodes and edges (call graph, "
-                "symbols, files and dependencies) in an ultra-lean way. "
-                "Used by the Web Dashboard for real-time 3D visualizations. "
-                "Does not include text summaries or embeddings."
-            ),
+            description="Return lightweight active node/edge topology (no summaries/embeddings).",
         )
         def get_full_topology(
             project_identifier: Optional[str] = None,
         ) -> dict:
-            """Returns the complete topology of nodes and edges in the database.
-
-            Args:
-                project_identifier: Optional project UUID or name to filter the data.
-
-            Returns:
-                Dictionary containing success, list of nodes and list of edges.
-            """
+            """Return lightweight graph topology."""
             return server._handle_get_full_topology(project_identifier)
 
         # --- delete_project ---
         @self._mcp.tool(
             name="delete_project",
-            description=(
-                "Physically removes a project and all linked records, "
-                "including nodes, edges, commits, trajectories and associated embeddings."
-            ),
+            description="Irreversibly delete a project and all cascaded nodes, edges, commits, trajectories, and vectors.",
         )
         def delete_project(project_identifier: str) -> dict:
-            """Removes a project and all its cascading data.
-
-            Args:
-                project_identifier: UUID or directory name of the project.
-            """
+            """Delete a project and cascaded data."""
             return server._handle_delete_project(project_identifier)
 
         # --- update_project ---
         @self._mcp.tool(
             name="update_project",
-            description=(
-                "Updates permitted cadastral fields of a project "
-                "(folder_name, primary_wing, privacy_level, summary)."
-            ),
+            description="Update project fields (folder_name, primary_wing, privacy_level, summary).",
         )
         def update_project(
             project_identifier: str,
@@ -1014,15 +806,7 @@ class GrafoConciergeServer:
             privacy_level: Optional[str] = None,
             summary: Optional[str] = None,
         ) -> dict:
-            """Updates a project registration.
-
-            Args:
-                project_identifier: UUID or directory name of the project.
-                folder_name: New directory name (optional).
-                primary_wing: New primary wing of the project (optional).
-                privacy_level: Privacy level (PUBLIC, INTERNAL, RESTRICTED) (optional).
-                summary: New descriptive summary of the project (optional).
-            """
+            """Update project metadata."""
             return server._handle_update_project(
                 project_identifier, folder_name, primary_wing, privacy_level, summary
             )
@@ -1030,35 +814,25 @@ class GrafoConciergeServer:
         # --- add_reference_wing ---
         @self._mcp.tool(
             name="add_reference_wing",
-            description="Associates a recommended reference wing (Reference Wing) with a project.",
+            description="Attach a reference wing to a project.",
         )
         def add_reference_wing(project_identifier: str, wing_name: str) -> dict:
-            """Associates a recommended wing with the project.
-
-            Args:
-                project_identifier: UUID or directory name of the project.
-                wing_name: Name of the wing to associate.
-            """
+            """Attach a reference wing."""
             return server._handle_add_reference_wing(project_identifier, wing_name)
 
         # --- remove_reference_wing ---
         @self._mcp.tool(
             name="remove_reference_wing",
-            description="Removes an associated reference wing (Reference Wing) from a project.",
+            description="Detach a reference wing from a project.",
         )
         def remove_reference_wing(project_identifier: str, wing_name: str) -> dict:
-            """Removes an associated wing from the project.
-
-            Args:
-                project_identifier: UUID or directory name of the project.
-                wing_name: Name of the wing to remove.
-            """
+            """Detach a reference wing."""
             return server._handle_remove_reference_wing(project_identifier, wing_name)
 
         # --- find_similar ---
         @self._mcp.tool(
             name="find_similar",
-            description="Searches other registered projects that share the same domain of technical expertise.",
+            description="Find related projects sharing the same technical wing.",
         )
         def find_similar(
             project_identifier: str,
@@ -1066,89 +840,53 @@ class GrafoConciergeServer:
             include_references: bool = False,
             all_wings: bool = False,
         ) -> dict:
-            """Searches similar projects in the same technical wing.
-
-            Args:
-                project_identifier: UUID or directory name of the anchor project.
-                limit: Maximum limit of projects returned (default: 5).
-                include_references: If True, includes reference wings in search.
-                all_wings: If True, searches in all wings indistinctly.
-            """
+            """Find similar projects by wing."""
             return server._handle_find_similar(project_identifier, limit, include_references, all_wings)
 
         # --- get_trajectories ---
         @self._mcp.tool(
             name="get_trajectories",
-            description="Retrieves the detailed history of cognitive trajectories and previous navigation steps of the project.",
+            description="Return cognitive trajectory history for a project.",
         )
         def get_trajectories(project_identifier: str) -> dict:
-            """Retrieves history of cognitive trajectories.
-
-            Args:
-                project_identifier: UUID or directory name of the project.
-            """
+            """Return project trajectories."""
             return server._handle_get_trajectories(project_identifier)
 
         # --- count_embeddings ---
         @self._mcp.tool(
             name="count_embeddings",
-            description="Returns the exact count of vectors (embeddings) stored in the vector collection.",
+            description="Count stored vectors globally or for one project.",
         )
         def count_embeddings(project_identifier: Optional[str] = None) -> dict:
-            """Counts collection vectors.
-
-            Args:
-                project_identifier: If provided, filters and counts only vectors of this project.
-            """
+            """Count stored embeddings."""
             return server._handle_count_embeddings(project_identifier)
 
         # --- reset_collection ---
         @self._mcp.tool(
             name="reset_collection",
-            description=(
-                "Destroys and recreates the physical vector collection (emergency repair). "
-                "WARNING: Irreversible operation that deletes ALL vectors!"
-            ),
+            description="Irreversibly destroy and recreate the vector collection (deletes ALL vectors).",
         )
         def reset_collection() -> dict:
-            """Destroys and recreates the collection of vectors."""
+            """Destroy and recreate vector collection."""
             return server._handle_reset_collection()
 
         # --- concierge_get_call_chain ---
         @self._mcp.tool(
             name="concierge_get_call_chain",
-            description=(
-                "Resolves recursive call chains over canonical 'edges' and 'nodes' tables in SQLite WAL. "
-                "Traverses relations where relation_type = 'calls', valid_to_commit IS NULL and status = 'ACTIVE'. "
-                "Note: Call edges are extracted from AST parsers based on symbol names (confidence_tag='EXTRACTED'), "
-                "not full static type checking; name collisions between functions in different files may cause false positives. "
-                "Excludes root start node from results. Scope is confined to a single project."
-            ),
+            description="Resolve recursive active 'calls' chain (AST name-based) from start_node within one project, excluding root.",
         )
         def tool_concierge_get_call_chain(
             start_node: str,
             depth_limit: int = 5,
             project_identifier: Optional[str] = None,
         ) -> list:
-            """Resolves recursive call chain dependencies via GraphRAGEngine.
-
-            Args:
-                start_node: Root file path (e.g. 'src/core.py') or symbol ('src/core.py::my_func').
-                depth_limit: Maximum traversal recursion depth (1 to 10). Default: 5.
-                project_identifier: Optional project UUID or folder_name. Required if start_node exists in multiple projects.
-
-            Returns:
-                Flat list of connected child file paths, ordered by depth then path, excluding root.
-            """
+            """Resolve recursive call chain."""
             return concierge_get_call_chain(start_node, depth_limit, project_identifier)
 
         # --- agent_save_checkpoint ---
         @self._mcp.tool(
             name="agent_save_checkpoint",
-            description=(
-                "Persists arbitrary AI agent state dictionaries as JSON blobs in SQLite WAL "
-                "under composite primary key (agent_id, session_id, checkpoint_id)."
-            ),
+            description="Persist agent state_dict JSON in SQLite WAL under (agent_id, session_id, checkpoint_id).",
         )
         def tool_agent_save_checkpoint(
             agent_id: str,
@@ -1156,17 +894,7 @@ class GrafoConciergeServer:
             checkpoint_id: str,
             state_dict: dict,
         ) -> str:
-            """Persists agent state in SQLite WAL via AgnosticCheckpointer.
-
-            Args:
-                agent_id: Identifier of the agent (e.g. primary_agent, cognitive_agent).
-                session_id: Unique session run identifier.
-                checkpoint_id: Identifier of the step/checkpoint (e.g. init, step_1).
-                state_dict: Arbitrary dictionary containing agent variables, memory, and state.
-
-            Returns:
-                JSON string with 'success' (bool) and 'message' (str).
-            """
+            """Persist agent checkpoint state."""
             return agent_save_checkpoint(
                 agent_id,
                 session_id,
@@ -1178,25 +906,14 @@ class GrafoConciergeServer:
         # --- agent_get_checkpoint ---
         @self._mcp.tool(
             name="agent_get_checkpoint",
-            description=(
-                "Retrieves and decodes the persisted state dictionary for a specific agent step."
-            ),
+            description="Load persisted state_dict for (agent_id, session_id, checkpoint_id), or {}.",
         )
         def tool_agent_get_checkpoint(
             agent_id: str,
             session_id: str,
             checkpoint_id: str,
         ) -> dict:
-            """Retrieves agent state from SQLite WAL via AgnosticCheckpointer.
-
-            Args:
-                agent_id: Identifier of the agent.
-                session_id: Session run identifier.
-                checkpoint_id: Step identifier.
-
-            Returns:
-                Decoded state dictionary, or {} if not found.
-            """
+            """Load agent checkpoint state."""
             return agent_get_checkpoint(
                 agent_id,
                 session_id,
@@ -1207,23 +924,13 @@ class GrafoConciergeServer:
         # --- agent_list_checkpoints ---
         @self._mcp.tool(
             name="agent_list_checkpoints",
-            description=(
-                "Returns the chronological timeline of checkpoints for Time-Travel navigation."
-            ),
+            description="List chronological checkpoints (checkpoint_id, created_at) for an agent session.",
         )
         def tool_agent_list_checkpoints(
             agent_id: str,
             session_id: str,
         ) -> list:
-            """Returns chronological timeline of checkpoints.
-
-            Args:
-                agent_id: Identifier of the agent.
-                session_id: Session run identifier.
-
-            Returns:
-                List of dicts with 'checkpoint_id' and 'created_at' ordered ASC.
-            """
+            """List chronological checkpoints."""
             return agent_list_checkpoints(
                 agent_id,
                 session_id,
@@ -1716,14 +1423,18 @@ class GrafoConciergeServer:
                     "error": f"node_ids accepts at most 20 items per batch (got {len(node_ids)}).",
                 }
             batch = self._gc.lazy_load_batch(node_ids, max_batch=20)
-            items = [
-                {
-                    "node": item,
-                    "edges_out": item.get("edges_out", []),
-                    "edges_in": item.get("edges_in", []),
+            items = []
+            for item in batch["nodes"]:
+                edges_out = item.get("edges_out", [])
+                edges_in = item.get("edges_in", [])
+                clean_node = {
+                    k: v for k, v in item.items() if k not in ("edges_out", "edges_in")
                 }
-                for item in batch["nodes"]
-            ]
+                items.append({
+                    "node": clean_node,
+                    "edges_out": edges_out,
+                    "edges_in": edges_in,
+                })
             logger.info(
                 "concierge_load batch OK: loaded=%d, not_found=%d",
                 batch["count"], len(batch["not_found"]),
@@ -1742,12 +1453,17 @@ class GrafoConciergeServer:
             }
 
         result = self._gc.lazy_load(node_id)
+        edges_out = result.get("edges_out", [])
+        edges_in = result.get("edges_in", [])
+        clean_node = {
+            k: v for k, v in result.items() if k not in ("edges_out", "edges_in")
+        }
         logger.info("concierge_load OK: node_id=%d", node_id)
         return {
             "success": True,
-            "node": result,
-            "edges_out": result.get("edges_out", []),
-            "edges_in": result.get("edges_in", []),
+            "node": clean_node,
+            "edges_out": edges_out,
+            "edges_in": edges_in,
         }
 
     # ===================================================================
@@ -1901,6 +1617,7 @@ class GrafoConciergeServer:
         status["components"]["governance"] = {
             "default_state": getattr(self._governor, "default_state", "PLANNING"),
             "max_state": getattr(self._governor, "max_state", "PLANNING"),
+            "tool_profile": getattr(self._governor, "tool_profile", "full"),
             "session_state": (
                 self._governor.get_session_state(session_id)
                 if hasattr(self._governor, "get_session_state")

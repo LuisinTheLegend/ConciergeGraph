@@ -1297,7 +1297,7 @@ class GrafoConcierge:
         node = self._store.get_node(node_id)
 
         # Update last_accessed (relevant for Selective Amnesia)
-        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         self._store.update_node(node_id, last_accessed=now)
 
         # Load enriched outgoing and incoming edges for context
@@ -1338,12 +1338,31 @@ class GrafoConcierge:
             )
 
         loaded_nodes: list[dict] = []
+        found_ids: list[int] = []
         not_found: list[int] = []
         for nid in deduped_ids:
             try:
-                loaded_nodes.append(self.lazy_load(nid))
+                node = self._store.get_node(nid)
             except NodeNotFoundError:
                 not_found.append(nid)
+                continue
+            edges_out = self._store.get_edges_from_enriched(nid)
+            edges_in = self._store.get_edges_to_enriched(nid)
+            loaded_nodes.append({
+                **node,
+                "edges_out": edges_out,
+                "edges_in": edges_in,
+            })
+            found_ids.append(nid)
+
+        if found_ids:
+            touch_batch = getattr(self._store, "touch_nodes_accessed_batch", None)
+            if callable(touch_batch):
+                touch_batch(found_ids)
+            else:
+                now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                for nid in found_ids:
+                    self._store.update_node(nid, last_accessed=now)
 
         return {
             "nodes": loaded_nodes,

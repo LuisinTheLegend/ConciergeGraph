@@ -23,6 +23,7 @@ Environment variables:
     GRAFO_JANITOR_INTERVAL → Janitor interval in seconds (default: 300)
     GRAFO_LOG_LEVEL       → Log level (default: INFO)
     GRAFO_TRANSPORT       → MCP transport: stdio or sse (default: stdio)
+    GRAFO_TOOL_PROFILE    → MCP tool exposure profile: full, brain, or code (default: full)
     GRAFO_STDIN_DECOUPLE  → Desacopla fd 0 no Windows para transporte stdio (default: 1)
 
 Usage:
@@ -430,6 +431,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         decouple_stdin_from_fd0()
 
     governance_default = os.environ.get("GRAFO_DEFAULT_STATE", "PLANNING").strip().upper() or "PLANNING"
+    tool_profile = os.environ.get("GRAFO_TOOL_PROFILE", "full").strip().lower() or "full"
     lightweight_active = os.environ.get("GRAFO_LIGHTWEIGHT_MODE", "false").strip().lower() == "true"
     llm_model, llm_provider, llm_enabled = _resolve_boot_llm_summary()
 
@@ -443,7 +445,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         os.environ.get("GRAFO_EMBEDDING_MODEL", "").strip() or EMBEDDING_MODEL or "all-MiniLM-L6-v2",
     )
     logger.info("  LLM:      %s (provider=%s, enabled=%s)", llm_model, llm_provider, llm_enabled)
-    logger.info("  Governance: default=%s", governance_default)
+    logger.info("  Governance: default=%s, profile=%s", governance_default, tool_profile)
     logger.info("  Lightweight: %s", lightweight_active)
     logger.info("  Janitor:  %ds", JANITOR_INTERVAL)
     logger.info("  Transport: %s", transport)
