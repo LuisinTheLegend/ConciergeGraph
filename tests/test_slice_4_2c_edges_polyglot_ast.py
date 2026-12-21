@@ -215,11 +215,11 @@ def test_t1_schema_3_9_0_composite_pk_and_delete_edge(tmp_path: Path) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
         mgr = SchemaManager(conn)
-        assert mgr.SCHEMA_VERSION == "3.9.0"
+        assert mgr.SCHEMA_VERSION == "4.0.0"
         mgr.apply_full_schema()
 
-        assert mgr.get_schema_version() == "3.9.0"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 309000
+        assert mgr.get_schema_version() == "4.0.0"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 400000
         assert _get_edges_pk_cols(conn) == ["source_id", "target_id", "relation_type"]
 
         idx_names = {
@@ -323,7 +323,7 @@ def test_t1_atomic_migration_from_legacy_3_8_2_and_custom_pk_guard(tmp_path: Pat
         mgr.apply_full_schema()
 
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert mgr.get_schema_version() == "3.9.0"
+        assert mgr.get_schema_version() == "4.0.0"
         assert _get_edges_pk_cols(conn) == ["source_id", "target_id", "relation_type"]
 
         rows = conn.execute(

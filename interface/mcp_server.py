@@ -158,8 +158,8 @@ class GrafoConciergeServer:
         janitor: Instance of JanitorService (autonomous maintenance).
     """
 
-    # Valid scope types for core memory and semantic facts operations.
-    _VALID_SCOPES: frozenset[str] = frozenset({"user", "session", "agent", "org"})
+    # Valid scope types for core memory and semantic facts operations (Schema v4.0.0).
+    _VALID_SCOPES: frozenset[str] = frozenset({"project", "user", "session", "agent", "org"})
     _VALID_FACT_SCOPES: frozenset[str] = frozenset({"project", "user", "session", "agent", "org"})
 
     def __init__(
@@ -594,26 +594,42 @@ class GrafoConciergeServer:
             project_uuid: str,
             phase: str,
             technical_changes: str,
-            updated_pointers: list[str],
+            updated_pointers: Optional[list[str]] = None,
             node_ids: Optional[list[int]] = None,
             node_summaries: Optional[dict[str, str]] = None,
+            source_client: Optional[str] = None,
+            decisions: Optional[list[str]] = None,
+            discarded: Optional[list[str]] = None,
+            next_steps: Optional[list[str]] = None,
         ) -> dict:
-            """Registers an audited memory commit.
+            """Registers an audited memory commit (with optional cross-chat hand-off).
 
             Args:
                 project_uuid: Project UUID or folder_name.
                 phase: Current phase (e.g., "planning", "build", "review", "done").
                 technical_changes: Description of the technical changes.
-                updated_pointers: List of updated pointers (e.g., ["core/middleware.py", "tests/test_x.py"]).
+                updated_pointers: Optional list of updated pointers (required for code projects without hand-off fields).
                 node_ids: IDs of the affected nodes (updates recency).
                 node_summaries: Optional map of file path, node label, or numeric node ID (e.g., {"core/middleware.py": "Facade...", "1438": "Auth handler"}) to concise 1-line architectural summary for $0 write-back.
+                source_client: Optional originating client name (e.g., "claude-desktop", "cursor", "antigravity", "codex").
+                decisions: Optional list of architectural/conceptual decisions made.
+                discarded: Optional list of rejected/discarded approaches.
+                next_steps: Optional list of concrete next steps for hand-off.
 
             Returns:
                 Dictionary with commit ID, status, summaries_updated count, and unmatched_keys.
             """
             return server._handle_commit(
-                project_uuid, phase, technical_changes,
-                updated_pointers, node_ids, node_summaries,
+                project_uuid,
+                phase,
+                technical_changes,
+                updated_pointers,
+                node_ids,
+                node_summaries,
+                source_client=source_client,
+                decisions=decisions,
+                discarded=discarded,
+                next_steps=next_steps,
             )
 
         # --- concierge_set_state ---
@@ -645,22 +661,36 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_wakeup",
             description=(
-                "Call at the start of every session to reactivate agent consciousness for a project. "
-                "Accepts project UUID or folder_name and returns the Context Compass, Reference Wings, "
-                "latest commits, statistics, semantic facts, core memory blocks, and ast_skeleton "
-                "($0 architectural overview of modules and top symbols)."
+                "Call at the start of every session to reactivate cross-chat consciousness. "
+                "When project_uuid is omitted, returns global ('user'/'default') memory and active projects. "
+                "When project_uuid (UUID or folder_name) is provided, returns Context Compass, Reference Wings, "
+                "latest commits/hand-offs, stats, project semantic facts & core memory, global_memory, "
+                "ast_skeleton, summarized_nodes, and optional privacy-safe focus_query matches within token_budget."
             ),
         )
-        def concierge_wakeup(project_uuid: str) -> dict:
-            """Agent consciousness reactivation.
+        def concierge_wakeup(
+            project_uuid: Optional[str] = None,
+            include_global: bool = True,
+            focus_query: Optional[str] = None,
+            token_budget: int = 1500,
+        ) -> dict:
+            """Agent consciousness reactivation (global-only or project-scoped).
 
             Args:
-                project_uuid: Project UUID or folder_name.
+                project_uuid: Optional project UUID or folder_name. Omit for global cross-chat wakeup.
+                include_global: Include global ('user', 'default') memory in the payload (default True).
+                focus_query: Optional query for compact, privacy-safe hybrid matches.
+                token_budget: Target token budget (clamped to [200, 8000], default 1500).
 
             Returns:
-                Dictionary with Compass, Wings, commits, stats, semantic facts, core memory blocks, and ast_skeleton.
+                Dictionary with wakeup context and budget telemetry.
             """
-            return server._handle_wakeup(project_uuid)
+            return server._handle_wakeup(
+                project_uuid=project_uuid,
+                include_global=include_global,
+                focus_query=focus_query,
+                token_budget=token_budget,
+            )
 
         # --- concierge_resume ---
         @self._mcp.tool(
@@ -792,16 +822,18 @@ class GrafoConciergeServer:
         @self._mcp.tool(
             name="concierge_store_fact",
             description=(
-                "Writes a semantic fact to the Memory Graph via SemanticExtractor. "
-                "Accepted scope_type values: 'project' (recommended for project decisions; "
-                "scope_id accepts UUID or folder_name and surfaces automatically in concierge_wakeup), "
-                "'user', 'session', 'agent', 'org'. Extractor decides ADD, UPDATE, DELETE or NOOP."
+                "Writes a semantic fact to the Memory Graph via SemanticExtractor or atomic supersession. "
+                "Accepted scope_type values: 'project' (keyed by project_uuid; "
+                "scope_id accepts UUID or folder_name and survives folder renames), "
+                "'user', 'session', 'agent', 'org'. Optionally pass supersedes_fact_id to atomically "
+                "invalidate an active fact in the same scope and replace it with the new statement."
             ),
         )
         def concierge_store_fact(
             scope_type: str,
             scope_id: str,
             fact_statement: str,
+            supersedes_fact_id: Optional[int] = None,
         ) -> dict:
             """Writes a semantic fact to the graph.
 
@@ -809,11 +841,14 @@ class GrafoConciergeServer:
                 scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
                 scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
                 fact_statement: Fact/preference text to write.
+                supersedes_fact_id: Optional active fact ID in the same scope to atomically invalidate and replace.
 
             Returns:
-                Dictionary with decisions made by SemanticExtractor.
+                Dictionary with decisions made (and superseded_fact_id when provided).
             """
-            return server._handle_store_fact(scope_type, scope_id, fact_statement)
+            return server._handle_store_fact(
+                scope_type, scope_id, fact_statement, supersedes_fact_id=supersedes_fact_id
+            )
 
         # --- concierge_list_facts ---
         @self._mcp.tool(
@@ -848,7 +883,8 @@ class GrafoConciergeServer:
             name="concierge_set_memory",
             description=(
                 "Writes or updates a persistent core memory block (user_core_memory). "
-                "Use to store preferences, settings, and permanent context of the user/session."
+                "Accepted scope_type values: 'project' (scope_id accepts UUID or folder_name), "
+                "'user', 'session', 'agent', 'org'."
             ),
         )
         def concierge_set_memory(
@@ -860,8 +896,8 @@ class GrafoConciergeServer:
             """Writes a persistent core memory block.
 
             Args:
-                scope_type: Scope type ('user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope.
+                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
+                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
                 block_label: Block label (e.g. 'preferred_language', 'persona_name').
                 content: Content to store in the block.
 
@@ -875,8 +911,9 @@ class GrafoConciergeServer:
             name="concierge_get_memory",
             description=(
                 "Queries persistent core memory blocks. "
-                "If block_label is provided, returns only that block. "
-                "If omitted, returns all blocks of the scope."
+                "Accepted scope_type values: 'project' (scope_id accepts UUID or folder_name), "
+                "'user', 'session', 'agent', 'org'. "
+                "If block_label is provided, returns only that block; otherwise returns all blocks of the scope."
             ),
         )
         def concierge_get_memory(
@@ -887,8 +924,8 @@ class GrafoConciergeServer:
             """Queries core memory blocks.
 
             Args:
-                scope_type: Scope type ('user', 'session', 'agent', 'org').
-                scope_id: Unique identifier of scope.
+                scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
+                scope_id: Unique identifier of scope (project UUID or folder_name when scope_type='project').
                 block_label: Specific label (optional). If absent, returns all.
 
             Returns:
@@ -902,23 +939,26 @@ class GrafoConciergeServer:
             description=(
                 "Registers utility feedback on a semantic fact (semantic_fact). "
                 "Triggers Bayesian learning: increments utility_alpha (success) or "
-                "utility_beta (failure), feeding Thompson Sampling of hybrid search."
+                "utility_beta (failure). Optionally set revoke=True to perform an auditable "
+                "bi-temporal soft-delete (sets t_invalid)."
             ),
         )
         def concierge_feedback(
             fact_id: int,
             was_useful: bool,
+            revoke: bool = False,
         ) -> dict:
-            """Registers utility feedback of a semantic fact.
+            """Registers utility feedback (and optional revocation) of a semantic fact.
 
             Args:
                 fact_id: ID of the semantic_fact to evaluate (id field returned by concierge_store_fact).
                 was_useful: True if the fact was useful in the response, False otherwise.
+                revoke: If True, invalidates (soft-deletes) the fact by setting t_invalid.
 
             Returns:
-                Dictionary with success, fact_id, was_useful and message.
+                Dictionary with success, fact_id, was_useful, revoked, and message.
             """
-            return server._handle_feedback(fact_id, was_useful)
+            return server._handle_feedback(fact_id, was_useful, revoke=revoke)
 
         # --- get_full_topology ---
         @self._mcp.tool(
@@ -1239,26 +1279,12 @@ class GrafoConciergeServer:
             )
 
     def _validate_scope(self, scope_type: str, scope_id: str) -> None:
-        """Validates scope_type against the allowed set and scope_id for non-emptiness.
+        """Validates scope_type against _VALID_SCOPES and scope_id for non-emptiness."""
+        self._normalize_memory_scope(scope_type, scope_id)
 
-        Args:
-            scope_type: Must be one of _VALID_SCOPES ('user', 'session', 'agent', 'org').
-            scope_id: Must be a non-empty, non-whitespace string.
-
-        Raises:
-            ValueError: If scope_type is unrecognized or scope_id is blank.
-        """
-        if scope_type not in self._VALID_SCOPES:
-            raise ValueError(
-                f"Invalid scope_type '{scope_type}'. "
-                f"Must be one of: {sorted(self._VALID_SCOPES)}"
-            )
-        if not scope_id or not scope_id.strip():
-            raise ValueError("scope_id cannot be empty.")
-
-    def _normalize_fact_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
-        """Validates and normalizes fact scope_type ('project', 'user', 'session', 'agent', 'org')."""
-        normalizer = getattr(self._gc, "_normalize_fact_scope", None)
+    def _normalize_memory_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
+        """Validates and normalizes memory/fact scopes (project resolves strictly to UUID)."""
+        normalizer = getattr(self._gc, "_normalize_memory_scope", None)
         if callable(normalizer):
             normalized = normalizer(scope_type, scope_id)
             if isinstance(normalized, tuple) and len(normalized) == 2:
@@ -1274,15 +1300,22 @@ class GrafoConciergeServer:
         clean_type = scope_type.strip().lower()
         clean_id = scope_id.strip()
         if clean_type == "project":
-            canonical = clean_id
             try:
                 proj = self._gc.store.get_project(clean_id)
-                if isinstance(proj, dict) and proj.get("folder_name"):
-                    canonical = str(proj["folder_name"]).strip()
-            except Exception:
-                pass
-            return "user", canonical
+            except Exception as exc:
+                raise ValueError(
+                    f"Project '{clean_id}' not found for scope_type='project'. "
+                    "Register the project first or pass a valid project UUID or folder_name."
+                ) from exc
+            resolved_uuid = str(proj.get("uuid") or "").strip() if isinstance(proj, dict) else ""
+            if not resolved_uuid:
+                raise ValueError(f"Project '{clean_id}' not found for scope_type='project'.")
+            return "project", resolved_uuid
         return clean_type, clean_id
+
+    def _normalize_fact_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
+        """Backward-compatible wrapper delegating to _normalize_memory_scope."""
+        return self._normalize_memory_scope(scope_type, scope_id)
 
     # ===================================================================
     # HANDLER: concierge_list_projects
@@ -1544,9 +1577,13 @@ class GrafoConciergeServer:
         project_uuid: str,
         phase: str,
         technical_changes: str,
-        updated_pointers: list[str],
+        updated_pointers: Optional[list[str]] = None,
         node_ids: Optional[list[int]] = None,
         node_summaries: Optional[dict[str, str]] = None,
+        source_client: Optional[str] = None,
+        decisions: Optional[list[str]] = None,
+        discarded: Optional[list[str]] = None,
+        next_steps: Optional[list[str]] = None,
     ) -> dict:
         """Handler for concierge_commit — delegates to Facade."""
         resolved_uuid = self._resolve_project_identifier(project_uuid)
@@ -1591,6 +1628,10 @@ class GrafoConciergeServer:
             updated_pointers=effective_pointers,
             node_ids=merged_node_ids,
             node_summaries=None,
+            source_client=source_client,
+            decisions=decisions,
+            discarded=discarded,
+            next_steps=next_steps,
         )
         logger.info(
             "concierge_commit OK: id=%d, project=%s, phase='%s', summaries_updated=%d, unmatched=%d",
@@ -1610,12 +1651,25 @@ class GrafoConciergeServer:
     # ===================================================================
 
     @_mcp_handler("concierge_wakeup")
-    def _handle_wakeup(self, project_uuid: str) -> dict:
-        """Handler for concierge_wakeup — delegates to Facade."""
-        resolved_uuid = self._resolve_project_identifier(project_uuid)
-        result = self._gc.wake_up(resolved_uuid)
+    def _handle_wakeup(
+        self,
+        project_uuid: Optional[str] = None,
+        include_global: bool = True,
+        focus_query: Optional[str] = None,
+        token_budget: int = 1500,
+    ) -> dict:
+        """Handler for concierge_wakeup — global-only or project-scoped."""
+        resolved_uuid: Optional[str] = None
+        if isinstance(project_uuid, str) and project_uuid.strip():
+            resolved_uuid = self._resolve_project_identifier(project_uuid.strip())
+        result = self._gc.wake_up(
+            project_uuid=resolved_uuid,
+            include_global=include_global,
+            focus_query=focus_query,
+            token_budget=token_budget,
+        )
         result["success"] = True
-        logger.info("concierge_wakeup OK: project=%s", resolved_uuid)
+        logger.info("concierge_wakeup OK: project=%s, mode=%s", resolved_uuid or "<global>", result.get("mode"))
         return result
 
     # ===================================================================
@@ -1942,10 +1996,14 @@ class GrafoConciergeServer:
 
     @_mcp_handler("concierge_store_fact")
     def _handle_store_fact(
-        self, scope_type: str, scope_id: str, fact_statement: str,
+        self,
+        scope_type: str,
+        scope_id: str,
+        fact_statement: str,
+        supersedes_fact_id: Optional[int] = None,
     ) -> dict:
         """Handler for concierge_store_fact — delegates to Facade with fail-fast validation."""
-        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
         if not fact_statement or not fact_statement.strip():
             raise ValueError("fact_statement cannot be empty.")
 
@@ -1953,10 +2011,11 @@ class GrafoConciergeServer:
             scope_type=scope_type,
             scope_id=scope_id,
             fact_statement=fact_statement,
+            supersedes_fact_id=supersedes_fact_id,
         )
         logger.info(
-            "concierge_store_fact OK: scope=%s/%s (effective=%s/%s), decisions=%d",
-            scope_type, scope_id, eff_scope_type, eff_scope_id, len(results),
+            "concierge_store_fact OK: scope=%s/%s (effective=%s/%s), decisions=%d, superseded=%s",
+            scope_type, scope_id, eff_scope_type, eff_scope_id, len(results), supersedes_fact_id,
         )
         payload: dict[str, Any] = {
             "success": True,
@@ -1966,10 +2025,11 @@ class GrafoConciergeServer:
         }
         if results and isinstance(results[0], dict) and results[0].get("fact_id") is not None:
             payload["fact_id"] = results[0]["fact_id"]
-        if scope_type.strip().lower() == "project":
+        if supersedes_fact_id is not None:
+            payload["superseded_fact_id"] = supersedes_fact_id
+        if eff_scope_type == "project":
             payload["effective_scope_type"] = eff_scope_type
             payload["effective_scope_id"] = eff_scope_id
-            payload["scope_alias_note"] = GrafoConcierge._PROJECT_SCOPE_ALIAS_NOTE
         return payload
 
     # ===================================================================
@@ -1981,7 +2041,7 @@ class GrafoConciergeServer:
         self, scope_type: str, scope_id: str,
     ) -> dict:
         """Handler for concierge_list_facts — delegates to Facade."""
-        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
         facts = self._gc.list_facts(scope_type=scope_type, scope_id=scope_id)
         logger.info(
             "concierge_list_facts OK: scope=%s/%s (effective=%s/%s), count=%d",
@@ -1994,10 +2054,9 @@ class GrafoConciergeServer:
             "facts_count": len(facts),
             "facts": facts,
         }
-        if scope_type.strip().lower() == "project":
+        if eff_scope_type == "project":
             payload["effective_scope_type"] = eff_scope_type
             payload["effective_scope_id"] = eff_scope_id
-            payload["scope_alias_note"] = GrafoConcierge._PROJECT_SCOPE_ALIAS_NOTE
         return payload
 
     # ===================================================================
@@ -2065,7 +2124,7 @@ class GrafoConciergeServer:
         content: str,
     ) -> dict:
         """Handler for concierge_set_memory — delegates to Facade with fail-fast validation."""
-        self._validate_scope(scope_type, scope_id)
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
         if not block_label or not block_label.strip():
             raise ValueError("block_label cannot be empty.")
         if not content or not content.strip():
@@ -2078,16 +2137,20 @@ class GrafoConciergeServer:
             content=content,
         )
         logger.info(
-            "concierge_set_memory OK: scope=%s/%s, label=%s, id=%s",
-            scope_type, scope_id, block_label, memory_id,
+            "concierge_set_memory OK: scope=%s/%s (effective=%s/%s), label=%s, id=%s",
+            scope_type, scope_id, eff_scope_type, eff_scope_id, block_label, memory_id,
         )
-        return {
+        payload: dict[str, Any] = {
             "success": True,
             "memory_id": memory_id,
             "scope_type": scope_type,
             "scope_id": scope_id,
             "block_label": block_label,
         }
+        if eff_scope_type == "project":
+            payload["effective_scope_type"] = eff_scope_type
+            payload["effective_scope_id"] = eff_scope_id
+        return payload
 
     # ===================================================================
     # HANDLER: concierge_get_memory
@@ -2101,43 +2164,60 @@ class GrafoConciergeServer:
         block_label: Optional[str],
     ) -> dict:
         """Handler for concierge_get_memory — delegates to Facade with fail-fast validation."""
-        self._validate_scope(scope_type, scope_id)
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
         blocks = self._gc.get_core_memory_blocks(
             scope_type=scope_type,
             scope_id=scope_id,
             block_label=block_label,
         )
         logger.info(
-            "concierge_get_memory OK: scope=%s/%s, label=%s, blocks=%d",
-            scope_type, scope_id, block_label or '*', len(blocks),
+            "concierge_get_memory OK: scope=%s/%s (effective=%s/%s), label=%s, blocks=%d",
+            scope_type, scope_id, eff_scope_type, eff_scope_id, block_label or '*', len(blocks),
         )
-        return {
+        payload: dict[str, Any] = {
             "success": True,
             "scope_type": scope_type,
             "scope_id": scope_id,
             "block_label": block_label,
             "blocks": blocks,
         }
+        if eff_scope_type == "project":
+            payload["effective_scope_type"] = eff_scope_type
+            payload["effective_scope_id"] = eff_scope_id
+        return payload
 
     # ===================================================================
     # HANDLER: concierge_feedback
     # ===================================================================
 
     @_mcp_handler("concierge_feedback")
-    def _handle_feedback(self, fact_id: int, was_useful: bool) -> dict:
-        """Handler for concierge_feedback — triggers Bayesian learning."""
-        self._gc.update_fact_utility(fact_id=fact_id, was_useful=was_useful)
-        updated_field = "utility_alpha" if was_useful else "utility_beta"
+    def _handle_feedback(
+        self,
+        fact_id: int,
+        was_useful: bool,
+        revoke: bool = False,
+    ) -> dict:
+        """Handler for concierge_feedback — Bayesian learning + optional bi-temporal revocation."""
+        self._gc.update_fact_utility(fact_id=fact_id, was_useful=was_useful, revoke=revoke)
+        if revoke:
+            updated_field = "t_invalid,utility_beta" if not was_useful else "t_invalid"
+            message = f"Fact {fact_id} revoked (t_invalid set)."
+            if not was_useful:
+                message = f"Fact {fact_id} revoked (t_invalid set) and utility_beta incremented."
+        else:
+            updated_field = "utility_alpha" if was_useful else "utility_beta"
+            message = f"{updated_field} incremented for fact {fact_id}."
         logger.info(
-            "concierge_feedback OK: fact_id=%d, was_useful=%s, %s+1",
-            fact_id, was_useful, updated_field,
+            "concierge_feedback OK: fact_id=%d, was_useful=%s, revoke=%s, %s",
+            fact_id, was_useful, revoke, updated_field,
         )
         return {
             "success": True,
             "fact_id": fact_id,
             "was_useful": was_useful,
+            "revoked": bool(revoke),
             "updated_field": updated_field,
-            "message": f"{updated_field} incremented for fact {fact_id}.",
+            "message": message,
         }
 
     # ===================================================================

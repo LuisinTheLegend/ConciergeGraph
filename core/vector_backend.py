@@ -180,7 +180,7 @@ class QdrantVectorStore(BaseVectorBackend):
                     )
             # Scope type must be one of the permitted scopes
             scope_type = metadata["scope_type"]
-            valid_scopes = {"user", "session", "agent", "org"}
+            valid_scopes = {"project", "user", "session", "agent", "org"}
             if scope_type not in valid_scopes:
                 raise ValueError(
                     f"Invalid scope_type '{scope_type}'. Accepted: {sorted(valid_scopes)}"

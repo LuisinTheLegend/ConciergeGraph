@@ -343,8 +343,8 @@ def test_p1_1_middleware_store_fact_syncs_to_qdrant_without_false_warning(
         assert len(fake_client.upserts) == 1
         col, points = fake_client.upserts[0]
         assert col == "episodic_memory"
-        assert points[0].payload["scope_type"] == "user"
-        assert points[0].payload["scope_id"] == "qdrant-proj"
+        assert points[0].payload["scope_type"] == "project"
+        assert points[0].payload["scope_id"] == project_uuid
     finally:
         store.close()
 
@@ -386,30 +386,28 @@ def test_p1_2b_store_fact_project_scope_observability_preserves_contract(
 ) -> None:
     server, gc, store = _make_isolated_server(tmp_path, monkeypatch, db_name="p1_2b.db")
     try:
-        assert SchemaManager.SCHEMA_VERSION == "3.9.0"
+        assert SchemaManager.SCHEMA_VERSION == "4.0.0"
         project_uuid = gc.register_project("alias-proj")
 
         direct = gc.store_fact("project", project_uuid, "Decision A")
         assert len(direct) == 1
-        assert direct[0]["effective_scope_type"] == "user"
-        assert direct[0]["effective_scope_id"] == "alias-proj"
-        assert isinstance(direct[0].get("scope_alias_note"), str)
-        assert "semantic_facts" in direct[0]["scope_alias_note"]
+        assert direct[0]["effective_scope_type"] == "project"
+        assert direct[0]["effective_scope_id"] == project_uuid
+        assert "scope_alias_note" not in direct[0]
 
         mcp_store = server._handle_store_fact("project", project_uuid, "Decision B")
         assert mcp_store["success"] is True
         assert mcp_store["scope_type"] == "project"
-        assert mcp_store["effective_scope_type"] == "user"
-        assert mcp_store["effective_scope_id"] == "alias-proj"
-        assert isinstance(mcp_store.get("scope_alias_note"), str)
-        assert "CHECK" in mcp_store["scope_alias_note"]
+        assert mcp_store["effective_scope_type"] == "project"
+        assert mcp_store["effective_scope_id"] == project_uuid
+        assert "scope_alias_note" not in mcp_store
 
         mcp_list = server._handle_list_facts("project", project_uuid)
         assert mcp_list["success"] is True
         assert mcp_list["scope_type"] == "project"
-        assert mcp_list["effective_scope_type"] == "user"
-        assert mcp_list["effective_scope_id"] == "alias-proj"
-        assert isinstance(mcp_list.get("scope_alias_note"), str)
+        assert mcp_list["effective_scope_type"] == "project"
+        assert mcp_list["effective_scope_id"] == project_uuid
+        assert "scope_alias_note" not in mcp_list
 
         statements = {f["fact_statement"] for f in gc.wake_up(project_uuid)["semantic_facts"]}
         assert {"Decision A", "Decision B"} <= statements

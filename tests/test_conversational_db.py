@@ -41,8 +41,8 @@ def test_conversational_tables_creation(temp_db):
 
 def test_user_core_memory_scope_constraint(temp_db):
     """Valida a restrição CHECK na coluna scope_type da tabela user_core_memory."""
-    # Escopos válidos: user, session, agent, org
-    for valid_scope in ["user", "session", "agent", "org"]:
+    # Escopos válidos: project, user, session, agent, org (Schema v4.0.0)
+    for valid_scope in ["project", "user", "session", "agent", "org"]:
         cur = temp_db.execute(
             """INSERT INTO user_core_memory (scope_type, scope_id, block_label, content)
                VALUES (?, ?, ?, ?)""",
@@ -55,7 +55,7 @@ def test_user_core_memory_scope_constraint(temp_db):
         temp_db.execute(
             """INSERT INTO user_core_memory (scope_type, scope_id, block_label, content)
                VALUES (?, ?, ?, ?)""",
-            ("project", "uuid-123", "persona", "Conteúdo inválido")
+            ("invalid_scope", "uuid-123", "persona", "Conteúdo inválido")
         )
 
 
@@ -122,9 +122,13 @@ def test_qdrant_vector_store_payload_validation():
         with pytest.raises(ValueError, match=r"(requires key|exige a chave)"):
             store._validate_payload(invalid_payload)
 
-    # 3. escopo inválido
+    # 3. escopo 'project' agora é válido (v4.0.0); escopo desconhecido é rejeitado
+    project_scope_payload = valid_payload.copy()
+    project_scope_payload["scope_type"] = "project"
+    store._validate_payload(project_scope_payload)
+
     invalid_scope_payload = valid_payload.copy()
-    invalid_scope_payload["scope_type"] = "project" # inválido
+    invalid_scope_payload["scope_type"] = "invalid_scope"
     with pytest.raises(ValueError, match=r"(Invalid scope_type|scope_type inválido)"):
         store._validate_payload(invalid_scope_payload)
 

@@ -271,7 +271,7 @@ def test_t2_project_scope_alias_without_schema_migration(
 ) -> None:
     server, gc, store = _make_isolated_env(tmp_path, monkeypatch, db_name="t2_facts.db")
     try:
-        assert SchemaManager.SCHEMA_VERSION == "3.9.0"
+        assert SchemaManager.SCHEMA_VERSION == "4.0.0"
         project_uuid = gc.register_project("meu-proj")
 
         res_uuid = server._handle_store_fact(
@@ -281,8 +281,8 @@ def test_t2_project_scope_alias_without_schema_migration(
         )
         assert res_uuid["success"] is True
         assert res_uuid["scope_type"] == "project"
-        assert res_uuid["effective_scope_type"] == "user"
-        assert res_uuid["effective_scope_id"] == "meu-proj"
+        assert res_uuid["effective_scope_type"] == "project"
+        assert res_uuid["effective_scope_id"] == project_uuid
         assert res_uuid["decisions"][0]["fact_id"] >= 1
 
         res_name = server._handle_store_fact(
@@ -291,8 +291,8 @@ def test_t2_project_scope_alias_without_schema_migration(
             fact_statement="Zero schema migration in v4.2.1",
         )
         assert res_name["success"] is True
-        assert res_name["effective_scope_type"] == "user"
-        assert res_name["effective_scope_id"] == "meu-proj"
+        assert res_name["effective_scope_type"] == "project"
+        assert res_name["effective_scope_id"] == project_uuid
 
         listed_by_name = server._handle_list_facts(scope_type="project", scope_id="meu-proj")
         listed_by_uuid = server._handle_list_facts(scope_type="project", scope_id=project_uuid)

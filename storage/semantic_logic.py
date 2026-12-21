@@ -9,7 +9,9 @@ in order to ensure isolation and prevent Database is Locked (Single-Writer).
 from __future__ import annotations
 
 import sqlite3
-from typing import Any
+from typing import Any, Optional
+
+from storage.schema import VALID_SCOPE_TYPES
 
 
 def insert_semantic_fact(
@@ -26,7 +28,7 @@ def insert_semantic_fact(
 
     Args:
         conn: Active SQLite connection.
-        scope_type: Scope type (user, session, agent, org).
+        scope_type: Scope type (project, user, session, agent, org).
         scope_id: Unique identifier of the scope.
         fact_statement: The text of the preference or extracted fact.
         utility_alpha: Historical successes of the fact (default: 1.0).
@@ -35,8 +37,10 @@ def insert_semantic_fact(
     Returns:
         The ID (rowid) of the newly inserted record.
     """
-    if scope_type not in ("user", "session", "agent", "org"):
-        raise ValueError(f"Invalid scope_type: '{scope_type}'. Accepted: user, session, agent, org")
+    if scope_type not in VALID_SCOPE_TYPES:
+        raise ValueError(
+            f"Invalid scope_type: '{scope_type}'. Accepted: {', '.join(sorted(VALID_SCOPE_TYPES))}"
+        )
     if not scope_id or not scope_id.strip():
         raise ValueError("scope_id cannot be empty or null")
     if not fact_statement or not fact_statement.strip():
@@ -50,6 +54,21 @@ def insert_semantic_fact(
     return cursor.lastrowid
 
 
+def get_semantic_fact_by_id(conn: sqlite3.Connection, fact_id: int) -> Optional[dict[str, Any]]:
+    """Returns a single semantic fact by primary key (including invalidated facts), or None."""
+    if isinstance(fact_id, bool) or not isinstance(fact_id, int):
+        raise ValueError("fact_id must be of type int")
+
+    cursor = conn.execute(
+        """SELECT id, scope_type, scope_id, fact_statement, t_valid, t_invalid, utility_alpha, utility_beta, created_at
+           FROM semantic_facts
+           WHERE id = ?""",
+        (fact_id,),
+    )
+    row = cursor.fetchone()
+    return dict(row) if row is not None else None
+
+
 def invalidate_semantic_fact(conn: sqlite3.Connection, fact_id: int) -> None:
     """Invalidates a semantic fact by setting t_invalid to the current timestamp.
 
@@ -59,13 +78,13 @@ def invalidate_semantic_fact(conn: sqlite3.Connection, fact_id: int) -> None:
         conn: Active SQLite connection.
         fact_id: ID of the semantic fact to be invalidated.
     """
-    if not isinstance(fact_id, int):
+    if isinstance(fact_id, bool) or not isinstance(fact_id, int):
         raise ValueError("fact_id must be of type int")
 
     conn.execute(
         """UPDATE semantic_facts
            SET t_invalid = datetime('now')
-           WHERE id = ?""",
+           WHERE id = ? AND t_invalid IS NULL""",
         (fact_id,)
     )
 
@@ -77,14 +96,16 @@ def get_active_semantic_facts(conn: sqlite3.Connection, scope_type: str, scope_i
 
     Args:
         conn: Active SQLite connection.
-        scope_type: Scope type (user, session, agent, org).
+        scope_type: Scope type (project, user, session, agent, org).
         scope_id: Unique identifier of the scope.
 
     Returns:
         List of dictionaries containing active facts data.
     """
-    if scope_type not in ("user", "session", "agent", "org"):
-        raise ValueError(f"Invalid scope_type: '{scope_type}'. Accepted: user, session, agent, org")
+    if scope_type not in VALID_SCOPE_TYPES:
+        raise ValueError(
+            f"Invalid scope_type: '{scope_type}'. Accepted: {', '.join(sorted(VALID_SCOPE_TYPES))}"
+        )
     if not scope_id or not scope_id.strip():
         raise ValueError("scope_id cannot be empty or null")
 
@@ -106,7 +127,7 @@ def update_memory_utility(conn: sqlite3.Connection, fact_id: int, was_useful: bo
         fact_id: ID of the semantic fact.
         was_useful: Boolean indicating if the fact was useful (True) or not (False).
     """
-    if not isinstance(fact_id, int):
+    if isinstance(fact_id, bool) or not isinstance(fact_id, int):
         raise ValueError("fact_id must be of type int")
 
     if was_useful:

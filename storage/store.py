@@ -28,7 +28,15 @@ from storage.connection import ConnectionManager
 
 if TYPE_CHECKING:
     from core.config import ConciergeConfig
-from storage.schema import SchemaManager, VALID_NODE_TYPES, VALID_PRIVACY_LEVELS, VALID_STATUSES
+from storage.schema import (
+    DEFAULT_GLOBAL_SCOPE_ID,
+    DEFAULT_GLOBAL_SCOPE_TYPE,
+    SchemaManager,
+    VALID_NODE_TYPES,
+    VALID_PRIVACY_LEVELS,
+    VALID_SCOPE_TYPES,
+    VALID_STATUSES,
+)
 from storage.logic import GraphLogic, TrajectoryNotFoundError, InvalidTransitionError
 
 logger = logging.getLogger("grafo-concierge.store")
@@ -852,35 +860,90 @@ class SqliteStore:
     # ===================================================================
 
     def create_commit(
-        self, project_uuid: str, phase: str, technical_changes: str,
-        updated_pointers: list[str], revisor_approved: bool = False,
+        self,
+        project_uuid: str,
+        phase: str,
+        technical_changes: str,
+        updated_pointers: Optional[list[str]] = None,
+        revisor_approved: bool = False,
         partial_audit: bool = False,
+        source_client: Optional[str] = None,
+        decisions: Optional[list[str]] = None,
+        discarded: Optional[list[str]] = None,
+        next_steps: Optional[list[str]] = None,
     ) -> int:
-        """Registers an audited memory commit.
+        """Registers an audited memory commit (with optional cross-chat hand-off).
 
-        Mandatory validation: technical_changes and updated_pointers cannot be empty.
+        Validation:
+            - technical_changes is always mandatory and non-empty.
+            - updated_pointers is required when no structured hand-off fields
+              (decisions/discarded/next_steps/source_client) are provided AND
+              the project currently has active nodes.
         """
-        if not technical_changes:
+        if not technical_changes or not str(technical_changes).strip():
             raise CommitValidationError("technical_changes is mandatory and cannot be empty.")
-        if not updated_pointers:
-            raise CommitValidationError("updated_pointers is mandatory and cannot be empty.")
-        pointers_json = json.dumps(updated_pointers, ensure_ascii=False)
 
-        def _do(conn, pu, ph, tc, up, ra, pa):
+        def _clean_str_list(items: Optional[list[str]]) -> list[str]:
+            if not items:
+                return []
+            return [str(x).strip() for x in items if str(x).strip()]
+
+        clean_client: Optional[str] = (
+            source_client.strip() if isinstance(source_client, str) and source_client.strip() else None
+        )
+        has_handoff_lists = (
+            decisions is not None or discarded is not None or next_steps is not None
+        )
+        handoff_json: Optional[str] = None
+        if has_handoff_lists:
+            handoff_payload = {
+                "decisions": _clean_str_list(decisions),
+                "discarded": _clean_str_list(discarded),
+                "next_steps": _clean_str_list(next_steps),
+            }
+            handoff_json = json.dumps(handoff_payload, ensure_ascii=False)
+
+        pointers = list(updated_pointers) if updated_pointers else []
+        has_handoff = handoff_json is not None or clean_client is not None
+
+        if not pointers and not has_handoff:
+            with self._conn_mgr.read() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM nodes WHERE project_uuid = ? AND status = 'ACTIVE'",
+                    (project_uuid,),
+                ).fetchone()
+                active_nodes = int(row["cnt"]) if row else 0
+            if active_nodes > 0:
+                raise CommitValidationError("updated_pointers is mandatory and cannot be empty.")
+
+        pointers_json = json.dumps(pointers, ensure_ascii=False)
+
+        def _do(conn, pu, ph, tc, up, ra, pa, sc, hj):
             cur = conn.execute(
                 """INSERT INTO commit_log
-                   (project_uuid, phase, technical_changes, updated_pointers, revisor_approved, partial_audit)
-                   VALUES (?,?,?,?,?,?)""",
-                (pu, ph, tc, up, int(ra), int(pa)))
+                   (project_uuid, phase, technical_changes, updated_pointers,
+                    revisor_approved, partial_audit, source_client, handoff_json)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (pu, ph, tc, up, int(ra), int(pa), sc, hj))
             return cur.lastrowid
-        return self._conn_mgr.write(_do, project_uuid, phase, technical_changes,
-                                     pointers_json, revisor_approved, partial_audit)
+
+        return self._conn_mgr.write(
+            _do,
+            project_uuid,
+            phase,
+            technical_changes,
+            pointers_json,
+            revisor_approved,
+            partial_audit,
+            clean_client,
+            handoff_json,
+        )
 
     def get_recent_commits(self, project_uuid: str, limit: int = 5) -> list[dict]:
-        """Returns the N most recent commits of a project."""
+        """Returns the N most recent commits of a project (with deserialized handoff)."""
         with self._conn_mgr.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM commit_log WHERE project_uuid = ? ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM commit_log WHERE project_uuid = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (project_uuid, limit)).fetchall()
         results = []
         for r in rows:
@@ -890,8 +953,71 @@ class SqliteStore:
                     d["updated_pointers"] = json.loads(d["updated_pointers"])
                 except (json.JSONDecodeError, TypeError):
                     pass
+            raw_handoff = d.get("handoff_json")
+            if raw_handoff:
+                try:
+                    parsed = json.loads(raw_handoff)
+                    d["handoff"] = parsed if isinstance(parsed, dict) else None
+                except (json.JSONDecodeError, TypeError):
+                    d["handoff"] = None
+            else:
+                d["handoff"] = None
+            d.setdefault("source_client", None)
             results.append(d)
         return results
+
+    def get_summarized_nodes(self, project_uuid: str, limit: int = 20) -> list[dict]:
+        """Returns active project nodes with non-empty summaries (never loads raw content)."""
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        with self._conn_mgr.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, label, node_type, summary, last_commit_at, last_accessed
+                FROM nodes
+                WHERE project_uuid = ?
+                  AND status = 'ACTIVE'
+                  AND valid_to_commit IS NULL
+                  AND summary IS NOT NULL
+                  AND trim(summary) != ''
+                ORDER BY
+                  CASE WHEN last_commit_at IS NOT NULL THEN 0 ELSE 1 END,
+                  last_commit_at DESC,
+                  CASE UPPER(node_type)
+                    WHEN 'MODULE' THEN 1
+                    WHEN 'CLASS' THEN 2
+                    WHEN 'FUNCTION' THEN 3
+                    WHEN 'METHOD' THEN 4
+                    ELSE 5
+                  END,
+                  id DESC
+                LIMIT ?
+                """,
+                (project_uuid, eff_limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_projects_overview(self) -> list[dict]:
+        """Returns a compact overview of all registered projects for global wake-up."""
+        with self._conn_mgr.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    p.uuid,
+                    p.folder_name,
+                    p.primary_wing,
+                    p.privacy_level,
+                    p.summary,
+                    p.updated_at,
+                    (SELECT MAX(c.created_at) FROM commit_log c WHERE c.project_uuid = p.uuid) AS last_commit_at,
+                    (SELECT COUNT(*) FROM commit_log c WHERE c.project_uuid = p.uuid) AS commits_count,
+                    (SELECT COUNT(*) FROM nodes n WHERE n.project_uuid = p.uuid AND n.status = 'ACTIVE') AS nodes_count
+                FROM projects p
+                ORDER BY COALESCE(last_commit_at, p.updated_at) DESC, p.folder_name ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # ===================================================================
     # REFERENCE WINGS
@@ -1128,7 +1254,7 @@ class SqliteStore:
     # USER CORE MEMORY — Complete CRUD (Patch 1)
     # ===================================================================
 
-    _VALID_SCOPE_TYPES: frozenset[str] = frozenset({"user", "session", "agent", "org"})
+    _VALID_SCOPE_TYPES: frozenset[str] = VALID_SCOPE_TYPES
 
     def set_core_memory(
         self,

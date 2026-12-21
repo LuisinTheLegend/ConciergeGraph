@@ -30,6 +30,7 @@ is exposed to the outside world. Everything flows through this facade.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid as uuid_lib
@@ -40,6 +41,11 @@ from core.config import ConciergeConfig, DEFAULT_CONFIG
 from core.project_index import ProjectIndex
 from core.hybrid_search import HybridSearchEngine
 from core.memory_extractor import SemanticExtractor
+from storage.schema import (
+    DEFAULT_GLOBAL_SCOPE_ID,
+    DEFAULT_GLOBAL_SCOPE_TYPE,
+    VALID_SCOPE_TYPES,
+)
 from storage.store import NodeNotFoundError, SqliteStore
 from storage.vector_store import ChromaVectorStore, EmbeddingManager
 if TYPE_CHECKING:
@@ -328,13 +334,10 @@ class GrafoConcierge:
         config: Centralized parameters (default: DEFAULT_CONFIG).
     """
 
-    _STORAGE_FACT_SCOPES: frozenset[str] = frozenset({"user", "session", "agent", "org"})
-    _VALID_FACT_SCOPES: frozenset[str] = frozenset({"project", "user", "session", "agent", "org"})
-    _PROJECT_SCOPE_ALIAS_NOTE: str = (
-        "scope_type='project' is stored under scope_type='user' (scope_id=<folder_name>) "
-        "to satisfy the semantic_facts CHECK(scope_type IN ('user','session','agent','org')) "
-        "constraint without schema migration and surface automatically in concierge_wakeup."
-    )
+    _STORAGE_FACT_SCOPES: frozenset[str] = VALID_SCOPE_TYPES
+    _VALID_FACT_SCOPES: frozenset[str] = VALID_SCOPE_TYPES
+    _WAKEUP_MIN_TOKEN_BUDGET: int = 200
+    _WAKEUP_MAX_TOKEN_BUDGET: int = 8000
 
     def __init__(
         self,
@@ -431,72 +434,350 @@ class GrafoConcierge:
     # WAKE UP — Re-activation of consciousness
     # ===================================================================
 
-    def wake_up(self, project_uuid: str) -> dict:
-        """Re-activates the agent's consciousness for a project.
+    @staticmethod
+    def _estimate_payload_tokens(obj: Any) -> int:
+        """Deterministic $0 token estimate (~4 chars/token) for JSON-serialized wakeup payload."""
+        raw = json.dumps(obj, ensure_ascii=False, default=str)
+        return (len(raw) + 3) // 4 if raw else 0
 
-        Returns the minimum context package necessary for the agent
-        to resume work: Compass, Reference Wings, and last commits.
+    def _load_global_memory(self) -> dict[str, list[dict]]:
+        """Loads canonical global ('user', 'default') core memory and active semantic facts."""
+        core_blocks: list[dict] = []
+        facts: list[dict] = []
+        try:
+            core_blocks = self._store.list_core_memory_blocks(
+                DEFAULT_GLOBAL_SCOPE_TYPE, DEFAULT_GLOBAL_SCOPE_ID
+            )
+        except Exception as e:
+            logger.warning("Failed to load global core memory: %s", e)
+        try:
+            from storage.semantic_logic import get_active_semantic_facts
 
-        Aligned with the MCP Tool concierge_wakeup.
+            with self._store._conn_mgr.read() as conn:
+                facts = get_active_semantic_facts(
+                    conn, DEFAULT_GLOBAL_SCOPE_TYPE, DEFAULT_GLOBAL_SCOPE_ID
+                )
+        except Exception as e:
+            logger.warning("Failed to load global semantic facts: %s", e)
+        return {
+            "core_memory": core_blocks,
+            "semantic_facts": facts,
+        }
 
-        Args:
-            project_uuid: Project UUID.
+    def _build_focused_matches(
+        self,
+        focus_query: Optional[str],
+        resolved_project_uuid: Optional[str],
+        top_k: int = 6,
+    ) -> list[dict]:
+        """Runs privacy-safe compact hybrid search for wake_up focus_query (no raw content)."""
+        if not isinstance(focus_query, str) or not focus_query.strip():
+            return []
+        clean_query = focus_query.strip()
+        is_global = resolved_project_uuid is None
+        anchor_uuid = "" if is_global else resolved_project_uuid
 
-        Returns:
-            Dict containing:
-            {
-                "project": dict (project data),
-                "resume": str (Context Compass),
-                "reference_wings": list[str],
-                "recent_commits": list[dict],
-                "stats": dict,
-            }
+        try:
+            allowed_uuids = set(
+                self._project_index.resolve_scoped_uuids(
+                    anchor_uuid,
+                    include_references=False,
+                    all_wings=is_global,
+                )
+            )
+            if not allowed_uuids:
+                return []
+            raw_results = self.hybrid_search(
+                query=clean_query,
+                project_uuid=anchor_uuid,
+                top_k=top_k,
+                include_references=False,
+                all_wings=is_global,
+            )
+        except Exception as e:
+            logger.warning("wake_up focus_query search failed: %s", e)
+            return []
+
+        matches: list[dict] = []
+        for item in raw_results:
+            nid = item.get("node_id")
+            if nid is None:
+                continue
+            try:
+                node = self._store.get_node(nid)
+            except Exception:
+                continue
+            if node.get("status") != "ACTIVE":
+                continue
+            node_proj = str(node.get("project_uuid") or "")
+            if node_proj not in allowed_uuids:
+                continue
+            if not is_global and node_proj != resolved_project_uuid:
+                continue
+            matches.append(
+                {
+                    "node_id": int(node["id"]),
+                    "project_uuid": node_proj,
+                    "label": str(node.get("label") or ""),
+                    "node_type": str(node.get("node_type") or ""),
+                    "summary": _truncate_text(str(node.get("summary") or ""), 180),
+                    "hybrid_score": round(float(item.get("score_final") or 0.0), 4),
+                }
+            )
+        return matches
+
+    def _apply_wakeup_budget(
+        self,
+        result: dict[str, Any],
+        token_budget: int,
+        mode: str,
+    ) -> dict[str, Any]:
+        """Applies deterministic $0 priority-based pruning to fit token_budget."""
+        clamped = max(
+            self._WAKEUP_MIN_TOKEN_BUDGET,
+            min(int(token_budget), self._WAKEUP_MAX_TOKEN_BUDGET),
+        )
+        truncated: list[str] = []
+
+        def _mark(section: str) -> None:
+            if section not in truncated:
+                truncated.append(section)
+
+        def _tokens() -> int:
+            return self._estimate_payload_tokens(result)
+
+        if _tokens() > clamped:
+            if mode == "global":
+                # Priority: global_memory > active_projects > focused_matches
+                while _tokens() > clamped and result.get("focused_matches"):
+                    result["focused_matches"].pop()
+                    _mark("focused_matches")
+                while _tokens() > clamped and result.get("active_projects"):
+                    result["active_projects"].pop()
+                    _mark("active_projects")
+                gm = result.get("global_memory")
+                if isinstance(gm, dict):
+                    while _tokens() > clamped and gm.get("semantic_facts"):
+                        gm["semantic_facts"].pop()
+                        _mark("global_memory")
+                    while _tokens() > clamped and gm.get("core_memory"):
+                        gm["core_memory"].pop()
+                        _mark("global_memory")
+            else:
+                # Priority: resume + global_memory + core_memory + semantic_facts
+                #         > recent_commits/handoffs > ast_skeleton > summarized_nodes > focused_matches
+                while _tokens() > clamped and result.get("focused_matches"):
+                    result["focused_matches"].pop()
+                    _mark("focused_matches")
+
+                while _tokens() > clamped and result.get("summarized_nodes"):
+                    result["summarized_nodes"].pop()
+                    _mark("summarized_nodes")
+
+                if _tokens() > clamped:
+                    skel = result.get("ast_skeleton")
+                    if isinstance(skel, dict) and (
+                        skel.get("top_symbols") or skel.get("modules") or skel.get("text")
+                    ):
+                        skel["top_symbols"] = []
+                        skel["modules"] = []
+                        skel["text"] = ""
+                        skel["estimated_tokens"] = 0
+                        _mark("ast_skeleton")
+
+                if _tokens() > clamped and isinstance(result.get("recent_commits"), list):
+                    commits = result["recent_commits"]
+                    while _tokens() > clamped and len(commits) > 1:
+                        commits.pop()
+                        _mark("recent_commits")
+                    if _tokens() > clamped and commits:
+                        c0 = dict(commits[0])
+                        if isinstance(c0.get("technical_changes"), str) and len(c0["technical_changes"]) > 120:
+                            c0["technical_changes"] = _truncate_text(c0["technical_changes"], 120)
+                            commits[0] = c0
+                            _mark("recent_commits")
+                    if _tokens() > clamped and commits:
+                        commits.pop()
+                        _mark("recent_commits")
+
+                if _tokens() > clamped and isinstance(result.get("semantic_facts"), list):
+                    while _tokens() > clamped and result["semantic_facts"]:
+                        result["semantic_facts"].pop()
+                        _mark("semantic_facts")
+
+                gm = result.get("global_memory")
+                if _tokens() > clamped and isinstance(gm, dict):
+                    while _tokens() > clamped and gm.get("semantic_facts"):
+                        gm["semantic_facts"].pop()
+                        _mark("global_memory")
+                    while _tokens() > clamped and gm.get("core_memory"):
+                        gm["core_memory"].pop()
+                        _mark("global_memory")
+
+                if _tokens() > clamped and isinstance(result.get("core_memory"), list):
+                    while _tokens() > clamped and result["core_memory"]:
+                        result["core_memory"].pop()
+                        _mark("core_memory")
+
+                if _tokens() > clamped and isinstance(result.get("reference_wings"), list) and result["reference_wings"]:
+                    result["reference_wings"] = []
+                    _mark("reference_wings")
+
+                if _tokens() > clamped and isinstance(result.get("resume"), str) and len(result["resume"]) > 120:
+                    result["resume"] = _truncate_text(result["resume"], 120)
+                    _mark("resume")
+
+        estimated = _tokens()
+        # Account for the budget envelope itself with one bounded pass if needed
+        result["budget"] = {
+            "token_budget": clamped,
+            "estimated_tokens": estimated,
+            "truncated_sections": truncated,
+        }
+        final_est = self._estimate_payload_tokens(result)
+        if final_est > clamped:
+            # Final trim on remaining optional fields so budget contract holds strictly
+            for key in ("focused_matches", "summarized_nodes", "recent_commits", "semantic_facts", "core_memory", "active_projects"):
+                if isinstance(result.get(key), list) and result[key]:
+                    while self._estimate_payload_tokens(result) > clamped and result[key]:
+                        result[key].pop()
+                        _mark(key)
+            if self._estimate_payload_tokens(result) > clamped and isinstance(result.get("project"), dict):
+                proj_summary = result["project"].get("summary")
+                if isinstance(proj_summary, str) and proj_summary:
+                    result["project"] = dict(result["project"], summary=_truncate_text(proj_summary, 60))
+                    _mark("project")
+            result["budget"]["truncated_sections"] = truncated
+            final_est = self._estimate_payload_tokens(result)
+        result["budget"]["estimated_tokens"] = final_est
+        return result
+
+    def wake_up(
+        self,
+        project_uuid: Optional[str] = None,
+        include_global: bool = True,
+        focus_query: Optional[str] = None,
+        token_budget: int = 1500,
+    ) -> dict:
+        """Re-activates the agent's consciousness (global-only or project-scoped).
+
+        Aligned with the MCP Tool concierge_wakeup. Read-only (zero SQLite writes).
         """
-        project = self._store.get_project(project_uuid)
-        ref_wings = self._project_index.get_reference_wings(project_uuid)
-        recent_commits = self._store.get_recent_commits(project_uuid, limit=5)
-        stats = self._store.get_project_stats(project_uuid)
+        raw_proj = str(project_uuid).strip() if isinstance(project_uuid, str) else ""
+        global_memory = (
+            self._load_global_memory()
+            if include_global
+            else {"core_memory": [], "semantic_facts": []}
+        )
+
+        # --- Global-only mode ---
+        if not raw_proj:
+            overview_fn = getattr(self._store, "get_projects_overview", None)
+            raw_projects = overview_fn() if callable(overview_fn) else self._store.list_projects()
+            active_projects: list[dict] = []
+            for p in raw_projects:
+                active_projects.append(
+                    {
+                        "uuid": p.get("uuid"),
+                        "folder_name": p.get("folder_name"),
+                        "primary_wing": p.get("primary_wing"),
+                        "privacy_level": p.get("privacy_level"),
+                        "summary": _truncate_text(str(p.get("summary") or ""), 160),
+                        "last_commit_at": p.get("last_commit_at"),
+                        "commits_count": int(p.get("commits_count") or 0),
+                        "nodes_count": int(p.get("nodes_count") or 0),
+                    }
+                )
+            focused_matches = self._build_focused_matches(focus_query, None)
+            result: dict[str, Any] = {
+                "mode": "global",
+                "global_memory": global_memory,
+                "active_projects": active_projects,
+                "focused_matches": focused_matches,
+            }
+            result = self._apply_wakeup_budget(result, token_budget=token_budget, mode="global")
+            logger.info(
+                "Wake-up (global): projects=%d, global_facts=%d, global_core=%d, matches=%d, tokens=%d/%d",
+                len(result["active_projects"]),
+                len(result["global_memory"].get("semantic_facts", [])),
+                len(result["global_memory"].get("core_memory", [])),
+                len(result["focused_matches"]),
+                result["budget"]["estimated_tokens"],
+                result["budget"]["token_budget"],
+            )
+            return result
+
+        # --- Project mode ---
+        project = self._store.get_project(raw_proj)
+        resolved_uuid = str(project.get("uuid") or raw_proj)
+        folder_name = str(project.get("folder_name") or "").strip()
+
+        ref_wings = self._project_index.get_reference_wings(resolved_uuid)
+        recent_commits = [
+            {k: v for k, v in c.items() if k != "handoff_json"}
+            for c in self._store.get_recent_commits(resolved_uuid, limit=5)
+        ]
+        stats = self._store.get_project_stats(resolved_uuid)
 
         resume = project.get("summary", "")
         if not resume:
-            resume = f"Project '{project.get('folder_name', 'unknown')}' — no Context Compass defined."
+            resume = f"Project '{folder_name or 'unknown'}' — no Context Compass defined."
 
-        # Include active semantic facts for the project scope
+        # Project semantic facts keyed by real ('project', resolved_uuid) scope
         semantic_facts: list[dict] = []
         try:
-            folder_name = project.get("folder_name", "")
-            if folder_name:
-                semantic_facts = self.list_facts("user", folder_name)
+            semantic_facts = self.list_facts("project", resolved_uuid)
         except Exception as e:
             logger.warning("Failed to load semantic facts on wake_up: %s", e)
 
-        # Include user core memory blocks for the project scope (read-only)
+        # Project core memory keyed by ('project', resolved_uuid), plus unshadowed legacy
+        # ('user', folder_name|uuid) blocks (excluding 'default'/'global') for read compatibility.
         core_memory: list[dict] = []
         try:
-            folder_name = project.get("folder_name", "")
-            seen_keys: set[tuple[str, str, str]] = set()
-            scope_ids: list[str] = []
-            if folder_name:
-                scope_ids.append(folder_name)
-            if project_uuid and project_uuid != folder_name:
-                scope_ids.append(project_uuid)
+            seen_labels: set[str] = set()
+            for block in self._store.list_core_memory_blocks("project", resolved_uuid):
+                label = str(block.get("block_label", ""))
+                seen_labels.add(label)
+                core_memory.append(block)
 
-            for scope_id in scope_ids:
-                for block in self.get_core_memory_blocks("user", scope_id):
-                    key = (
-                        str(block.get("scope_type", "")),
-                        str(block.get("scope_id", "")),
-                        str(block.get("block_label", "")),
-                    )
-                    if key not in seen_keys:
-                        seen_keys.add(key)
+            legacy_scope_ids: list[str] = []
+            if folder_name and folder_name.lower() not in ("default", "global"):
+                legacy_scope_ids.append(folder_name)
+            if resolved_uuid and resolved_uuid != folder_name and resolved_uuid.lower() not in ("default", "global"):
+                legacy_scope_ids.append(resolved_uuid)
+
+            for legacy_id in legacy_scope_ids:
+                for block in self._store.list_core_memory_blocks("user", legacy_id):
+                    label = str(block.get("block_label", ""))
+                    if label not in seen_labels:
+                        seen_labels.add(label)
                         core_memory.append(block)
         except Exception as e:
             logger.warning("Failed to load core memory on wake_up: %s", e)
 
-        ast_skeleton = self._build_ast_skeleton(project_uuid)
+        ast_skeleton = self._build_ast_skeleton(resolved_uuid)
+
+        summarized_nodes: list[dict] = []
+        sum_fn = getattr(self._store, "get_summarized_nodes", None)
+        if callable(sum_fn):
+            try:
+                for n in sum_fn(resolved_uuid, limit=20):
+                    summarized_nodes.append(
+                        {
+                            "node_id": int(n["id"]),
+                            "label": str(n.get("label") or ""),
+                            "node_type": str(n.get("node_type") or ""),
+                            "summary": _truncate_text(str(n.get("summary") or ""), 180),
+                            "last_commit_at": n.get("last_commit_at"),
+                        }
+                    )
+            except Exception as e:
+                logger.warning("Failed to load summarized nodes on wake_up: %s", e)
+
+        focused_matches = self._build_focused_matches(focus_query, resolved_uuid)
 
         result = {
+            "mode": "project",
             "project": project,
             "resume": resume,
             "reference_wings": ref_wings,
@@ -504,17 +785,25 @@ class GrafoConcierge:
             "stats": stats,
             "semantic_facts": semantic_facts,
             "core_memory": core_memory,
+            "global_memory": global_memory,
             "ast_skeleton": ast_skeleton,
+            "summarized_nodes": summarized_nodes,
+            "focused_matches": focused_matches,
         }
+        result = self._apply_wakeup_budget(result, token_budget=token_budget, mode="project")
 
         logger.info(
-            "Wake-up: project=%s, commits=%d, ref_wings=%d, semantic_facts=%d, core_memory=%d, skeleton_tokens=%d",
-            project_uuid,
-            len(recent_commits),
-            len(ref_wings),
-            len(semantic_facts),
-            len(core_memory),
-            ast_skeleton.get("estimated_tokens", 0),
+            "Wake-up (project): project=%s, commits=%d, ref_wings=%d, semantic_facts=%d, core_memory=%d, "
+            "summarized=%d, matches=%d, tokens=%d/%d",
+            resolved_uuid,
+            len(result["recent_commits"]),
+            len(result["reference_wings"]),
+            len(result["semantic_facts"]),
+            len(result["core_memory"]),
+            len(result["summarized_nodes"]),
+            len(result["focused_matches"]),
+            result["budget"]["estimated_tokens"],
+            result["budget"]["token_budget"],
         )
         return result
 
@@ -912,34 +1201,31 @@ class GrafoConcierge:
         project_uuid: str,
         phase: str,
         technical_changes: str,
-        updated_pointers: list[str],
+        updated_pointers: Optional[list[str]] = None,
         node_ids: Optional[list[int]] = None,
         node_summaries: Optional[dict[str, str]] = None,
+        source_client: Optional[str] = None,
+        decisions: Optional[list[str]] = None,
+        discarded: Optional[list[str]] = None,
+        next_steps: Optional[list[str]] = None,
     ) -> int:
-        """Registers a memory commit in the graph.
+        """Registers a memory commit in the graph (with optional cross-chat hand-off).
 
         Each commit saves technical changes and updated pointers.
         If node_ids or node_summaries are provided, updates node summaries
         ($0 write-back) and updates last_commit_at of affected nodes.
 
         Aligned with the MCP Tool concierge_commit.
-
-        Args:
-            project_uuid: Project UUID.
-            phase: Current phase (planning, build, done, review).
-            technical_changes: Description of technical changes.
-            updated_pointers: List of updated pointers.
-            node_ids: IDs of affected nodes (to update recency).
-            node_summaries: Optional map of file path or node label to 1-line summary.
-
-        Returns:
-            ID of the created commit.
         """
         commit_id = self._store.create_commit(
             project_uuid=project_uuid,
             phase=phase,
             technical_changes=technical_changes,
             updated_pointers=updated_pointers,
+            source_client=source_client,
+            decisions=decisions,
+            discarded=discarded,
+            next_steps=next_steps,
         )
 
         updated_ids = self.apply_node_summaries(project_uuid, node_summaries)
@@ -1192,8 +1478,11 @@ class GrafoConcierge:
     # STORE FACT — Storing Semantic Facts via SemanticExtractor
     # ===================================================================
 
-    def _normalize_fact_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
-        """Normalizes semantic fact scopes, mapping 'project' -> ('user', folder_name)."""
+    def _normalize_memory_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
+        """Normalizes memory/fact scopes, resolving 'project' strictly to ('project', project_uuid).
+
+        Fails closed with ValueError when scope_type='project' references an unregistered project.
+        """
         if not isinstance(scope_type, str) or not scope_type.strip():
             raise ValueError(
                 f"Invalid scope_type '{scope_type}'. "
@@ -1205,57 +1494,99 @@ class GrafoConcierge:
         clean_type = scope_type.strip().lower()
         clean_id = scope_id.strip()
 
-        if clean_type == "project":
-            canonical_id = clean_id
-            try:
-                project = self._store.get_project(clean_id)
-                folder_name = project.get("folder_name")
-                if isinstance(folder_name, str) and folder_name.strip():
-                    canonical_id = folder_name.strip()
-            except Exception:
-                pass
-            return "user", canonical_id
-
         if clean_type not in self._STORAGE_FACT_SCOPES:
             raise ValueError(
                 f"Invalid scope_type '{scope_type}'. "
                 f"Must be one of: {sorted(self._VALID_FACT_SCOPES)}"
             )
+
+        if clean_type == "project":
+            try:
+                project = self._store.get_project(clean_id)
+            except Exception as exc:
+                raise ValueError(
+                    f"Project '{clean_id}' not found for scope_type='project'. "
+                    "Register the project first or pass a valid project UUID or folder_name."
+                ) from exc
+            resolved_uuid = str(project.get("uuid") or "").strip() if isinstance(project, dict) else ""
+            if not resolved_uuid:
+                raise ValueError(
+                    f"Project '{clean_id}' not found for scope_type='project'."
+                )
+            return "project", resolved_uuid
+
         return clean_type, clean_id
+
+    def _normalize_fact_scope(self, scope_type: str, scope_id: str) -> tuple[str, str]:
+        """Backward-compatible wrapper delegating to _normalize_memory_scope."""
+        return self._normalize_memory_scope(scope_type, scope_id)
 
     def store_fact(
         self,
         scope_type: str,
         scope_id: str,
         fact_statement: str,
+        supersedes_fact_id: Optional[int] = None,
     ) -> list[dict]:
-        """Stores a semantic fact in the graph via SemanticExtractor.
-
-        The SemanticExtractor evaluates the fact against existing facts
-        of the scope and decides: ADD, UPDATE, DELETE, or NOOP.
+        """Stores a semantic fact in the graph via SemanticExtractor or atomic supersession.
 
         Aligned with the MCP Tool concierge_store_fact.
-
-        Args:
-            scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
-            scope_id: Unique identifier of the scope (or project UUID/folder_name when scope_type='project').
-            fact_statement: Text of the fact/preference to store.
-
-        Returns:
-            List of dicts detailing the decisions made.
-
-        Raises:
-            RuntimeError: If SemanticExtractor is not configured.
         """
-        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
-        is_project_alias = scope_type.strip().lower() == "project"
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
+        if not isinstance(fact_statement, str) or not fact_statement.strip():
+            raise ValueError("fact_statement cannot be empty.")
+        clean_stmt = fact_statement.strip()
 
-        if self._semantic_extractor is None:
+        if supersedes_fact_id is not None:
+            if isinstance(supersedes_fact_id, bool) or not isinstance(supersedes_fact_id, int) or supersedes_fact_id <= 0:
+                raise ValueError("supersedes_fact_id must be a positive integer.")
+
+            def _do_supersede(conn) -> list[dict]:
+                from storage.semantic_logic import (
+                    get_semantic_fact_by_id,
+                    insert_semantic_fact,
+                    invalidate_semantic_fact,
+                )
+
+                old_fact = get_semantic_fact_by_id(conn, supersedes_fact_id)
+                if old_fact is None:
+                    raise ValueError(
+                        f"Cannot supersede fact #{supersedes_fact_id}: fact not found."
+                    )
+                if old_fact.get("t_invalid") is not None:
+                    raise ValueError(
+                        f"Cannot supersede fact #{supersedes_fact_id}: fact is already invalidated."
+                    )
+                if (
+                    old_fact["scope_type"] != eff_scope_type
+                    or old_fact["scope_id"] != eff_scope_id
+                ):
+                    raise ValueError(
+                        f"Cross-scope supersession blocked: fact #{supersedes_fact_id} belongs to "
+                        f"{old_fact['scope_type']}/{old_fact['scope_id']}, "
+                        f"expected {eff_scope_type}/{eff_scope_id}."
+                    )
+                invalidate_semantic_fact(conn, supersedes_fact_id)
+                new_id = insert_semantic_fact(conn, eff_scope_type, eff_scope_id, clean_stmt)
+                return [{
+                    "fact": clean_stmt,
+                    "action": "UPDATE",
+                    "target_id": supersedes_fact_id,
+                    "superseded_fact_id": supersedes_fact_id,
+                    "fact_id": new_id,
+                }]
+
+            results = self._store.write_callback(_do_supersede)
+            logger.info(
+                "store_fact (supersede): scope=%s/%s, superseded=%d, new_fact_id=%s",
+                eff_scope_type, eff_scope_id, supersedes_fact_id, results[0].get("fact_id"),
+            )
+        elif self._semantic_extractor is None:
             def _do_direct_store(conn) -> list[dict]:
                 from storage.semantic_logic import insert_semantic_fact
-                fact_id = insert_semantic_fact(conn, eff_scope_type, eff_scope_id, fact_statement.strip())
+                fact_id = insert_semantic_fact(conn, eff_scope_type, eff_scope_id, clean_stmt)
                 return [{
-                    "fact": fact_statement.strip(),
+                    "fact": clean_stmt,
                     "action": "ADD",
                     "target_id": None,
                     "fact_id": fact_id
@@ -1271,7 +1602,7 @@ class GrafoConcierge:
                     conn=conn,
                     scope_type=eff_scope_type,
                     scope_id=eff_scope_id,
-                    new_facts=[fact_statement],
+                    new_facts=[clean_stmt],
                 )
 
             results = self._store.write_callback(_do_store)
@@ -1308,12 +1639,11 @@ class GrafoConcierge:
         except Exception as q_err:
             logger.warning("Failed to synchronize semantic fact in Qdrant: %s", q_err)
 
-        if is_project_alias and results:
+        if eff_scope_type == "project" and results:
             for item in results:
                 if isinstance(item, dict):
                     item.setdefault("effective_scope_type", eff_scope_type)
                     item.setdefault("effective_scope_id", eff_scope_id)
-                    item.setdefault("scope_alias_note", self._PROJECT_SCOPE_ALIAS_NOTE)
 
         return results
 
@@ -1328,21 +1658,11 @@ class GrafoConcierge:
     ) -> list[dict]:
         """Returns all active semantic facts for a given scope.
 
-        A fact is considered active if its t_invalid is NULL
-        (i.e., it has not been revoked).
-
         Aligned with the MCP Tool concierge_list_facts.
-
-        Args:
-            scope_type: Scope type ('project', 'user', 'session', 'agent', 'org').
-            scope_id: Unique identifier of the scope (or project UUID/folder_name when scope_type='project').
-
-        Returns:
-            List of dicts with active semantic facts data.
         """
         from storage.semantic_logic import get_active_semantic_facts
 
-        eff_scope_type, eff_scope_id = self._normalize_fact_scope(scope_type, scope_id)
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
         with self._store._conn_mgr.read() as conn:
             facts = get_active_semantic_facts(conn, eff_scope_type, eff_scope_id)
 
@@ -1353,7 +1673,7 @@ class GrafoConcierge:
         return facts
 
     # ===================================================================
-    # USER CORE MEMORY — Patch 1
+    # USER CORE MEMORY — Patch 1 (Real 'project' scope in v4.0.0)
     # ===================================================================
 
     def set_core_memory(
@@ -1363,18 +1683,9 @@ class GrafoConcierge:
         block_label: str,
         content: str,
     ) -> int:
-        """Stores or updates a core memory block of the user/session.
-
-        Args:
-            scope_type: 'user', 'session', 'agent', or 'org'.
-            scope_id: Unique identifier of the scope.
-            block_label: Label of the memory block.
-            content: Content to store.
-
-        Returns:
-            ID of the inserted/updated record.
-        """
-        return self._store.set_core_memory(scope_type, scope_id, block_label, content)
+        """Stores or updates a core memory block (project, user, session, agent, org)."""
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
+        return self._store.set_core_memory(eff_scope_type, eff_scope_id, block_label, content)
 
     def get_core_memory_blocks(
         self,
@@ -1382,45 +1693,47 @@ class GrafoConcierge:
         scope_id: str,
         block_label: Optional[str] = None,
     ) -> list[dict]:
-        """Returns core memory blocks for a scope.
-
-        Args:
-            scope_type: Scope type.
-            scope_id: Unique identifier of the scope.
-            block_label: If provided, returns only the specific block
-                         (list with 0 or 1 element). If absent, returns all.
-
-        Returns:
-            List of dicts with the user_core_memory records.
-        """
+        """Returns core memory blocks for a scope (project, user, session, agent, org)."""
+        eff_scope_type, eff_scope_id = self._normalize_memory_scope(scope_type, scope_id)
         if block_label:
-            record = self._store.get_core_memory(scope_type, scope_id, block_label)
+            record = self._store.get_core_memory(eff_scope_type, eff_scope_id, block_label)
             return [record] if record else []
-        return self._store.list_core_memory_blocks(scope_type, scope_id)
+        return self._store.list_core_memory_blocks(eff_scope_type, eff_scope_id)
 
     # ===================================================================
-    # BAYESIAN FEEDBACK LOOP — Patch 3
+    # BAYESIAN FEEDBACK LOOP — Patch 3 (+ optional revoke in v4.0.0)
     # ===================================================================
 
-    def update_fact_utility(self, fact_id: int, was_useful: bool) -> None:
-        """Updates the Bayesian utility of a semantic_fact.
-
-        Increments utility_alpha (success) or utility_beta (failure) of the fact,
-        feeding Thompson Sampling in HybridSearchEngine.
-
-        Args:
-            fact_id: ID of the semantic fact.
-            was_useful: True if the fact was useful, False otherwise.
-        """
-        from storage.semantic_logic import update_memory_utility
+    def update_fact_utility(
+        self,
+        fact_id: int,
+        was_useful: bool,
+        revoke: bool = False,
+    ) -> None:
+        """Updates Bayesian utility of a semantic_fact and optionally revokes it (soft-delete)."""
+        from storage.semantic_logic import (
+            get_semantic_fact_by_id,
+            invalidate_semantic_fact,
+            update_memory_utility,
+        )
 
         def _do_update(conn) -> None:
-            update_memory_utility(conn, fact_id, was_useful)
+            if revoke:
+                old_fact = get_semantic_fact_by_id(conn, fact_id)
+                if old_fact is None:
+                    raise ValueError(f"Semantic fact #{fact_id} not found.")
+                if old_fact.get("t_invalid") is not None:
+                    raise ValueError(f"Semantic fact #{fact_id} is already revoked.")
+                invalidate_semantic_fact(conn, fact_id)
+                if not was_useful:
+                    update_memory_utility(conn, fact_id, False)
+            else:
+                update_memory_utility(conn, fact_id, was_useful)
 
         self._store.write_callback(_do_update)
         logger.info(
-            "update_fact_utility: fact_id=%d, was_useful=%s → %s atualizado.",
-            fact_id, was_useful, "utility_alpha" if was_useful else "utility_beta",
+            "update_fact_utility: fact_id=%d, was_useful=%s, revoke=%s",
+            fact_id, was_useful, revoke,
         )
 
     # ===================================================================

@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger("grafo-concierge.schema")
 
@@ -43,6 +43,13 @@ VALID_PRIVACY_LEVELS: frozenset[str] = frozenset({
 VALID_STATUSES: frozenset[str] = frozenset({
     "ACTIVE", "STALE", "ARCHIVED"
 })
+
+VALID_SCOPE_TYPES: frozenset[str] = frozenset({
+    "project", "user", "session", "agent", "org"
+})
+
+DEFAULT_GLOBAL_SCOPE_TYPE: str = "user"
+DEFAULT_GLOBAL_SCOPE_ID: str = "default"
 
 
 # ---------------------------------------------------------------------------
@@ -118,12 +125,14 @@ CREATE TABLE IF NOT EXISTS commit_log (
     updated_pointers  TEXT NOT NULL,
     revisor_approved  INTEGER NOT NULL DEFAULT 0,
     partial_audit     INTEGER NOT NULL DEFAULT 0,
+    source_client     TEXT NULL,
+    handoff_json      TEXT NULL,
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS user_core_memory (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    scope_type    TEXT NOT NULL CHECK(scope_type IN ('user', 'session', 'agent', 'org')),
+    scope_type    TEXT NOT NULL CHECK(scope_type IN ('project', 'user', 'session', 'agent', 'org')),
     scope_id      TEXT NOT NULL,
     block_label   TEXT NOT NULL,
     content       TEXT,
@@ -133,7 +142,7 @@ CREATE TABLE IF NOT EXISTS user_core_memory (
 
 CREATE TABLE IF NOT EXISTS semantic_facts (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    scope_type     TEXT NOT NULL CHECK(scope_type IN ('user', 'session', 'agent', 'org')),
+    scope_type     TEXT NOT NULL CHECK(scope_type IN ('project', 'user', 'session', 'agent', 'org')),
     scope_id       TEXT NOT NULL,
     fact_statement TEXT NOT NULL,
     t_valid        TEXT NOT NULL DEFAULT (datetime('now')),
@@ -231,7 +240,7 @@ class SchemaManager:
     """
 
     # Semantic schema version for controlling future migrations.
-    SCHEMA_VERSION: str = "3.9.0"
+    SCHEMA_VERSION: str = "4.0.0"
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
@@ -272,6 +281,23 @@ class SchemaManager:
                 self._conn.execute("ALTER TABLE semantic_facts ADD COLUMN utility_beta REAL NOT NULL DEFAULT 1.0;")
                 self._conn.commit()
                 logger.info("Migration: 'utility_beta' column added to table 'semantic_facts'.")
+
+            # Ensure 'source_client' and 'handoff_json' columns exist in commit_log (v4.0.0)
+            cursor = self._conn.execute("PRAGMA table_info(commit_log)")
+            commit_cols = [row[1] for row in cursor.fetchall()]
+            if "source_client" not in commit_cols:
+                self._conn.execute("ALTER TABLE commit_log ADD COLUMN source_client TEXT NULL;")
+                self._conn.commit()
+                logger.info("Migration: 'source_client' column added to table 'commit_log'.")
+            if "handoff_json" not in commit_cols:
+                self._conn.execute("ALTER TABLE commit_log ADD COLUMN handoff_json TEXT NULL;")
+                self._conn.commit()
+                logger.info("Migration: 'handoff_json' column added to table 'commit_log'.")
+
+            # Atomic migration (3.9.0 -> 4.0.0): allow 'project' in scope_type CHECK constraints
+            # and safely promote legacy project-scoped rows from 'user' -> 'project' keyed by UUID.
+            self._migrate_scope_check_tables_v4()
+            self._migrate_legacy_project_scopes_v4()
 
             # Ensure 'owner_hash' column exists in agent_checkpoints (BL-012)
             cursor = self._conn.execute("PRAGMA table_info(agent_checkpoints)")
@@ -453,6 +479,237 @@ class SchemaManager:
         except Exception as e:
             self._conn.rollback()
             logger.error("Failed to apply schema: %s", e)
+            raise
+
+    def _migrate_scope_check_tables_v4(self) -> None:
+        """Atomically upgrades semantic_facts and user_core_memory CHECK constraints to include 'project'."""
+        # 1. semantic_facts
+        sem_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='semantic_facts'"
+        ).fetchone()
+        if sem_row and sem_row[0] and "'project'" not in str(sem_row[0]).lower():
+            if getattr(self._conn, "in_transaction", False):
+                self._conn.commit()
+            existing_sem_cols = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(semantic_facts)").fetchall()
+            }
+            ordered_sem_cols = (
+                "id",
+                "scope_type",
+                "scope_id",
+                "fact_statement",
+                "t_valid",
+                "t_invalid",
+                "utility_alpha",
+                "utility_beta",
+                "created_at",
+            )
+            copy_cols = [c for c in ordered_sem_cols if c in existing_sem_cols]
+            cols_sql = ", ".join(copy_cols)
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute("DROP TABLE IF EXISTS semantic_facts_new;")
+                self._conn.execute("""
+                    CREATE TABLE semantic_facts_new (
+                        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope_type     TEXT NOT NULL CHECK(scope_type IN ('project', 'user', 'session', 'agent', 'org')),
+                        scope_id       TEXT NOT NULL,
+                        fact_statement TEXT NOT NULL,
+                        t_valid        TEXT NOT NULL DEFAULT (datetime('now')),
+                        t_invalid      TEXT NULL,
+                        utility_alpha  REAL NOT NULL DEFAULT 1.0,
+                        utility_beta   REAL NOT NULL DEFAULT 1.0,
+                        created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+                    );
+                """)
+                if cols_sql:
+                    self._conn.execute(
+                        f"INSERT INTO semantic_facts_new ({cols_sql}) SELECT {cols_sql} FROM semantic_facts;"
+                    )
+                self._conn.execute("DROP TABLE semantic_facts;")
+                self._conn.execute("ALTER TABLE semantic_facts_new RENAME TO semantic_facts;")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_semantic_facts_scope ON semantic_facts(scope_type, scope_id);"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_semantic_facts_temporal ON semantic_facts(t_valid, t_invalid);"
+                )
+                self._conn.execute("COMMIT;")
+                logger.info("Migration: 'semantic_facts' CHECK constraint upgraded to include 'project'.")
+            except Exception as mig_err:
+                if getattr(self._conn, "in_transaction", False):
+                    self._conn.execute("ROLLBACK;")
+                logger.error("semantic_facts CHECK migration failed and rolled back: %s", mig_err)
+                raise
+
+        # 2. user_core_memory
+        mem_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='user_core_memory'"
+        ).fetchone()
+        if mem_row and mem_row[0] and "'project'" not in str(mem_row[0]).lower():
+            if getattr(self._conn, "in_transaction", False):
+                self._conn.commit()
+            existing_mem_cols = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(user_core_memory)").fetchall()
+            }
+            ordered_mem_cols = (
+                "id",
+                "scope_type",
+                "scope_id",
+                "block_label",
+                "content",
+                "updated_at",
+            )
+            copy_cols = [c for c in ordered_mem_cols if c in existing_mem_cols]
+            cols_sql = ", ".join(copy_cols)
+            order_sql = "updated_at ASC, id ASC" if "updated_at" in existing_mem_cols else "id ASC"
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute("DROP TABLE IF EXISTS user_core_memory_new;")
+                self._conn.execute("""
+                    CREATE TABLE user_core_memory_new (
+                        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope_type    TEXT NOT NULL CHECK(scope_type IN ('project', 'user', 'session', 'agent', 'org')),
+                        scope_id      TEXT NOT NULL,
+                        block_label   TEXT NOT NULL,
+                        content       TEXT,
+                        updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+                        UNIQUE(scope_type, scope_id, block_label)
+                    );
+                """)
+                if cols_sql:
+                    self._conn.execute(
+                        f"INSERT OR REPLACE INTO user_core_memory_new ({cols_sql}) "
+                        f"SELECT {cols_sql} FROM user_core_memory ORDER BY {order_sql};"
+                    )
+                self._conn.execute("DROP TABLE user_core_memory;")
+                self._conn.execute("ALTER TABLE user_core_memory_new RENAME TO user_core_memory;")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_user_core_memory_scope ON user_core_memory(scope_type, scope_id);"
+                )
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_core_memory_scope_label "
+                    "ON user_core_memory(scope_type, scope_id, block_label);"
+                )
+                self._conn.execute("COMMIT;")
+                logger.info("Migration: 'user_core_memory' CHECK constraint upgraded to include 'project'.")
+            except Exception as mig_err:
+                if getattr(self._conn, "in_transaction", False):
+                    self._conn.execute("ROLLBACK;")
+                logger.error("user_core_memory CHECK migration failed and rolled back: %s", mig_err)
+                raise
+
+    def _migrate_legacy_project_scopes_v4(self) -> None:
+        """Promotes legacy ('user', <project_uuid|folder_name>) rows to ('project', <project_uuid>).
+
+        Never migrates 'default' or 'global' unless an explicit project is registered with that
+        exact name/uuid. Resolves UNIQUE(scope_type, scope_id, block_label) collisions in
+        user_core_memory by preserving the row with the newest updated_at.
+        """
+        proj_cols = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        if "uuid" not in proj_cols or "folder_name" not in proj_cols:
+            return
+        proj_rows = self._conn.execute("SELECT uuid, folder_name FROM projects").fetchall()
+        if not proj_rows:
+            return
+
+        uuid_set: set[str] = set()
+        folder_counts: dict[str, int] = {}
+        folder_to_uuid: dict[str, str] = {}
+        for row in proj_rows:
+            p_uuid = str(row[0] or "").strip()
+            p_folder = str(row[1] or "").strip()
+            if p_uuid:
+                uuid_set.add(p_uuid)
+            if p_folder:
+                folder_counts[p_folder] = folder_counts.get(p_folder, 0) + 1
+                folder_to_uuid[p_folder] = p_uuid
+
+        # Only map unambiguous folder names to avoid cross-project misattribution.
+        unambiguous_folders = {
+            fname: uid for fname, uid in folder_to_uuid.items() if folder_counts.get(fname) == 1
+        }
+
+        def _resolve_target_uuid(scope_id: str) -> Optional[str]:
+            if scope_id in uuid_set:
+                return scope_id
+            if scope_id in unambiguous_folders:
+                return unambiguous_folders[scope_id]
+            return None
+
+        sem_candidates = self._conn.execute(
+            "SELECT id, scope_id FROM semantic_facts WHERE scope_type = 'user'"
+        ).fetchall()
+        sem_updates: list[tuple[str, int]] = []
+        for row in sem_candidates:
+            row_id = int(row[0])
+            scope_id = str(row[1] or "").strip()
+            target_uuid = _resolve_target_uuid(scope_id)
+            if target_uuid is not None:
+                sem_updates.append((target_uuid, row_id))
+
+        mem_candidates = self._conn.execute(
+            """SELECT id, scope_id, block_label, content, updated_at
+               FROM user_core_memory
+               WHERE scope_type = 'user'
+               ORDER BY updated_at ASC, id ASC"""
+        ).fetchall()
+        mem_to_migrate: list[tuple[int, str, str, Any, Any]] = []
+        for row in mem_candidates:
+            row_id = int(row[0])
+            scope_id = str(row[1] or "").strip()
+            target_uuid = _resolve_target_uuid(scope_id)
+            if target_uuid is not None:
+                mem_to_migrate.append((row_id, target_uuid, str(row[2]), row[3], row[4]))
+
+        if not sem_updates and not mem_to_migrate:
+            return
+
+        if getattr(self._conn, "in_transaction", False):
+            self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            for target_uuid, row_id in sem_updates:
+                self._conn.execute(
+                    "UPDATE semantic_facts SET scope_type = 'project', scope_id = ? WHERE id = ?",
+                    (target_uuid, row_id),
+                )
+
+            for row_id, target_uuid, block_label, content, updated_at in mem_to_migrate:
+                existing = self._conn.execute(
+                    """SELECT id, updated_at
+                       FROM user_core_memory
+                       WHERE scope_type = 'project' AND scope_id = ? AND block_label = ?""",
+                    (target_uuid, block_label),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute(
+                        "UPDATE user_core_memory SET scope_type = 'project', scope_id = ? WHERE id = ?",
+                        (target_uuid, row_id),
+                    )
+                else:
+                    ex_id = int(existing[0])
+                    ex_updated = existing[1]
+                    if (str(updated_at or ""), row_id) > (str(ex_updated or ""), ex_id):
+                        self._conn.execute(
+                            "UPDATE user_core_memory SET content = ?, updated_at = ? WHERE id = ?",
+                            (content, updated_at, ex_id),
+                        )
+                    self._conn.execute("DELETE FROM user_core_memory WHERE id = ?", (row_id,))
+
+            self._conn.execute("COMMIT;")
+            if sem_updates or mem_to_migrate:
+                logger.info(
+                    "Migration v4.0.0: promoted %d semantic_facts and %d user_core_memory rows to 'project' scope.",
+                    len(sem_updates),
+                    len(mem_to_migrate),
+                )
+        except Exception as mig_err:
+            if getattr(self._conn, "in_transaction", False):
+                self._conn.execute("ROLLBACK;")
+            logger.error("Legacy project scope migration failed and rolled back: %s", mig_err)
             raise
 
     def verify_tables_exist(self) -> dict[str, bool]:
