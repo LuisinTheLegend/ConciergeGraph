@@ -109,7 +109,7 @@ def test_pyproject_spdx_metadata_build_requires_and_clean_core_deps():
 
     project = data["project"]
     assert project["version"] == get_version()
-    assert Version(project["version"]) >= Version("4.2.2")
+    assert Version(project["version"]) >= Version("4.3.0")
     assert "palace" not in project["description"].lower()
     assert project["license"] == "MIT"
     assert project.get("license-files") == ["LICENSE"]

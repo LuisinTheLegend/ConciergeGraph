@@ -5,6 +5,21 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-21
+
+### Release `v4.3.0` — Cross-Chat Single Brain (Schema `4.0.0`), Perfis `GRAFO_TOOL_PROFILE`, Schemas Enxutos e Deduplicação de `concierge_load`
+
+- **Fatia `4.3-A` (commit `dab1cea`) — Schema SQLite `4.0.0`, Escopo `project` Nativo, Memória Bi-Temporal `$0`, Hand-offs de Sessão e `concierge_wakeup` Global/Orçado (`storage/schema.py`, `storage/store.py`, `storage/semantic_logic.py`, `core/middleware.py`, `core/vector_backend.py`, `interface/mcp_server.py`):**
+  - Migração idempotente do schema SQLite `3.9.0 -> 4.0.0` com conversão segura de dados legados (preservando `('user', 'default')` e `('user', 'global')`, resolvendo colisões `UNIQUE` em `core_memory` pelo `updated_at` mais recente) e adição das colunas de hand-off em `commit_log`.
+  - Isolamento nativo de `scope_type="project"` chaveado por `project_uuid` (resistente a renomeação), simetria em `concierge_set_memory` / `concierge_get_memory` com validação *fail-closed* para projetos não registrados e aceitação de `scope_type="project"` na validação de payload do `QdrantVectorStore` (`episodic_memory`).
+  - Higiene bi-temporal `$0`: substituição explícita via `supersedes_fact_id` (com guarda contra cruzamento de escopo) e revogação via `concierge_feedback(..., revoke=True)`.
+  - Hand-off cross-chat em `concierge_commit` (`source_client`, `decisions`, `discarded`, `next_steps`), incluindo suporte a projetos conceituais/sem código e preservação de `CommitValidationError` para projetos de código sem hand-off nem ponteiros.
+  - `concierge_wakeup` em modo global (quando `project_uuid` é omitido), retornando `active_projects` e filtragem estrita `PUBLIC`-only em `focus_query`, além de suporte a `include_global`, `focus_query` e `token_budget` com poda determinística no modo projeto, mantendo o catálogo invariante de 31 ferramentas.
+- **Fatia `4.3-B` (commit `6522acb`) — Perfis `GRAFO_TOOL_PROFILE`, Schemas Enxutos e Deduplicação de `concierge_load` (`core/mcp_governor.py`, `core/middleware.py`, `interface/mcp_server.py`, `main.py`, `storage/store.py`):**
+  - Adicionado `GRAFO_TOOL_PROFILE` (`full`: 18/29/31; `brain`: 6/12/12; `code`: 11/18/18 em `PLANNING`/`EXECUTION`/`MAINTENANCE`, padrão `full`) com banner de inicialização, validação *fail-closed* (`ValueError` para perfil inválido) e bloqueio ativo (`SecurityException`) em `governed_call_tool` preservando o invariante `BL-011`.
+  - Enxugamento (*thinning*) dos schemas das ferramentas MCP (`brain/EXECUTION < 1500` tokens, `code/EXECUTION < 2200` tokens) preservando integralmente o contrato de nomes/propriedades/`required` das 31 ferramentas.
+  - Deduplicação de `edges_out` e `edges_in` em `concierge_load` (modos unitário e em lote) e consolidação da atualização de `last_accessed` em escrita única em lote em `lazy_load_batch` (`1` escrita para `N` nós existentes; `0` quando todos ausentes).
+
 ## [4.2.2] - 2026-12-20
 
 ### Patch `v4.2.2` — Hardening de Isolamento Vetorial, Privacidade `INTERNAL`, SSE *Fail-Closed*, Storage/Janitor e Unificação da Fila de Escrita

@@ -9,7 +9,7 @@ English · [Português (Brasil)](README.pt-BR.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Protocol MCP](https://img.shields.io/badge/Protocol-MCP-purple.svg)](https://modelcontextprotocol.io/)
 [![MCP Tools](https://img.shields.io/badge/MCP%20Tools-31-blue.svg)](docs-grafo-concierge/README.md)
-[![Tests Passing](https://img.shields.io/badge/Tests-471%20Passed-brightgreen.svg)](tests/)
+[![Tests Passing](https://img.shields.io/badge/Tests-486%20Passed-brightgreen.svg)](tests/)
 
 Concierge Graph is a local-first memory and polyglot AST code graph server built around the **Model Context Protocol (MCP)** that gives AI coding assistants (Cursor, Claude Desktop, and autonomous agents) persistent project memory, hybrid retrieval, a `$0` architectural skeleton on wakeup, recursive call-chain queries, durable agent checkpoints, and least-privilege governed tool disclosure — backed by **SQLite WAL (with FTS5)** and pluggable vector storage (**ChromaDB** by default, optional **Qdrant**).
 
@@ -17,16 +17,16 @@ Concierge Graph is a local-first memory and polyglot AST code graph server built
 
 ---
 
-## Core Capabilities (V4.2)
+## Core Capabilities (V4.3)
 
-1. **SQLite WAL + FTS5 Relational Graph (`storage/`)**: Stores projects, code nodes, composite-keyed `calls`/`imports` edges (schema `3.9.0`), semantic facts, memory commits, and durable agent checkpoints (`agent_checkpoints`) in a local SQLite database with WAL mode and full-text indexing.
+1. **SQLite WAL + FTS5 Relational Graph (`storage/`)**: Stores projects, code nodes, composite-keyed `calls`/`imports` edges (schema `4.0.0`), semantic facts with native `scope_type="project"` isolation keyed by `project_uuid`, memory commits, and durable agent checkpoints (`agent_checkpoints`) in a local SQLite database with WAL mode and full-text indexing.
 2. **Tri-Signal Hybrid Search v4 (`core/hybrid_search.py`)**: Blends dense vector similarity (`sentence-transformers` + ChromaDB/Qdrant), SQLite FTS5 BM25 lexical scoring, and topological/recency signals with strict project/wing scoping, query-time orphan vector filtering, and `node_types` filtering in `concierge_search` (e.g., `["CLASS", "FUNCTION", "METHOD"]`).
 3. **Optional Polyglot AST & Resumable Local-First Ingestion (`ingestion/`, `services/janitor.py`)**: Core installation parses Python natively; install `pip install "concierge-graph[ast]"` for polyglot `tree-sitter` AST support across **Python, TypeScript/JavaScript/TSX, Go, and Rust** with `calls` + `imports` edges and explicit `parse_quality` (`AST`, `STRUCTURED`, `DEGRADED`). `concierge_mine` runs 100% locally without external LLM calls by default (`summarize=False`), writes SQLite first, processes embeddings in sub-batches with `time_budget_seconds` (`90s` default in MCP), and resumes cleanly if it returns `status: "partial"`; explicit LLM summarization is available via `concierge summarize`.
-4. **`$0` AST Skeleton & Write-Back Summaries (`core/middleware.py`, `interface/mcp_server.py`)**: `concierge_wakeup` includes a deterministic `$0` `ast_skeleton` (`< 300 tokens`) highlighting indexed modules and top symbols by `call_in_degree`. Agents can persist optional 1-line `node_summaries` back into SQLite + FTS5 via `concierge_commit` with zero external LLM API calls.
+4. **`$0` AST Skeleton, Cross-Chat Wakeup & Write-Back Summaries (`core/middleware.py`, `interface/mcp_server.py`)**: `concierge_wakeup` includes a deterministic `$0` `ast_skeleton` (`< 300 tokens`) highlighting indexed modules and top symbols by `call_in_degree`, and supports cross-chat operation: omitting `project_uuid` runs global mode returning `active_projects` and `PUBLIC`-only `focus_query` results, while project mode supports `include_global`, `focus_query`, and `token_budget` with deterministic pruning. Bi-temporal memory hygiene runs at `$0` via `supersedes_fact_id` and `concierge_feedback(..., revoke=True)`. `concierge_commit` supports session hand-offs (`source_client`, `decisions`, `discarded`, `next_steps`) and optional 1-line `node_summaries` written back into SQLite + FTS5 with zero external LLM API calls.
 5. **Native MCP AX & Observability (`interface/mcp_server.py`)**: Exposes native `instructions` during the MCP handshake, resolves projects by UUID or `folder_name` in `concierge_wakeup`, `concierge_commit`, `concierge_resume`, and `concierge_status`, and includes `governance`, `vector_store`, and `llm` observability blocks in `concierge_status`.
 6. **Recursive Call-Chain GraphRAG (`core/graph_rag.py`)**: Traverses multi-hop `calls` dependencies over SQLite `edges` using `WITH RECURSIVE` CTEs protected by strict pipe-delimited cycle guards (`|node|`).
 7. **Durable Agent Checkpoints with Ownership Binding (`core/checkpointer.py`)**: Persists and retrieves structured agent state dictionaries in `agent_checkpoints` via `agent_save_checkpoint`, `agent_get_checkpoint`, and `agent_list_checkpoints` with strict argument resolution, corrupt-JSON detection, and SHA-256 `owner_hash` namespace verification (`GRAFO_AGENT_TOKEN` over `stdio`, or `X-Grafo-Agent-Token` over HTTP/SSE decoupled from `Authorization: Bearer`, falling back to an ephemeral per-`ServerSession` secret).
-8. **Least-Privilege MCP Governance (`core/mcp_governor.py`)**: Classifies all **31 live MCP tools** across a 3-state hierarchy (**18 `READ_ONLY` in `PLANNING` / 29 tools in `EXECUTION` / 31 tools in `MAINTENANCE`**), defaulting to `PLANNING` (`GRAFO_DEFAULT_STATE`) as a hard privilege ceiling (`max_state`). Sessions are bound server-side to the MCP transport (`WeakKeyDictionary`), undeclared tool arguments are rejected, and both `list_tools` (`ListToolsRequest`) and runtime execution enforce fail-closed governance filtering.
+8. **Least-Privilege MCP Governance & Tool Profiles (`core/mcp_governor.py`)**: Classifies all **31 live MCP tools** across a 3-state hierarchy (**18 `READ_ONLY` in `PLANNING` / 29 tools in `EXECUTION` / 31 tools in `MAINTENANCE`**), defaulting to `PLANNING` (`GRAFO_DEFAULT_STATE`) as a hard privilege ceiling (`max_state`). Optional `GRAFO_TOOL_PROFILE` restricts exposed and callable tools to `full` (default: 18/29/31), `brain` (6/12/12), or `code` (11/18/18) across `PLANNING`/`EXECUTION`/`MAINTENANCE`. Sessions are bound server-side to the MCP transport (`WeakKeyDictionary`), undeclared tool arguments are rejected, and both `list_tools` (`ListToolsRequest`) and runtime execution enforce fail-closed governance and profile filtering.
 9. **Domain Neutrality & Optional Lightweight Mode**: Project wings are strictly free-form user/agent strings (`tests/test_domain_neutrality_guard.py`). Set `GRAFO_LIGHTWEIGHT_MODE=true` to operate using SQLite FTS5 BM25 (**~86 MB RSS** measured in the reproducible `lightweight` benchmark) without vector model overhead, and `LLMAdapter` automatically runs at **zero cost** (`is_enabled=False`) when no provider API key is configured or `GRAFO_LLM_MODEL=none`.
 
 ---
@@ -64,9 +64,9 @@ Concierge Graph is a local-first memory and polyglot AST code graph server built
 
 ## Quick Start
 
-### Quick Install (`v4.2.2`)
+### Quick Install (`v4.3.0`)
 
-> **Release & PyPI Status:** Version `4.2.2` builds on `v4.2.1` and `v4.2.0` (following `v4.1.1` and `v4.1.0`, which superseded the legacy `v3.8.2` PyPI release and pre-audit `V4.0.0` GitHub tag).
+> **Release & PyPI Status:** Version `4.3.0` builds on `v4.2.2`, `v4.2.1`, and `v4.2.0` (following `v4.1.1` and `v4.1.0`, which superseded the legacy `v3.8.2` PyPI release and pre-audit `V4.0.0` GitHub tag).
 
 1. **Install via pip (or from source in editable mode):**
    ```bash
@@ -99,10 +99,11 @@ Concierge Graph is a local-first memory and polyglot AST code graph server built
    GRAFO_LLM_MODEL=none
    GRAFO_TRANSPORT=stdio
    GRAFO_DEFAULT_STATE=PLANNING   # 18 READ_ONLY / 29 EXECUTION / 31 MAINTENANCE; set EXECUTION to allow register/mine/commit/write tools
+   GRAFO_TOOL_PROFILE=full        # full (18/29/31) | brain (6/12/12) | code (11/18/18) across PLANNING/EXECUTION/MAINTENANCE
    GRAFO_DB_PATH=./data/concierge.db
    GRAFO_CHROMA_PATH=./data/chroma
    ```
-   > **Governance & env precedence tip:** MCP sessions start in `GRAFO_DEFAULT_STATE=PLANNING` (18 `READ_ONLY` tools). Set `GRAFO_DEFAULT_STATE=EXECUTION` (29 tools) to enable `concierge_register`, `concierge_mine`, `concierge_commit`, and memory writes, or `MAINTENANCE` (31 tools) for destructive tools. Remember that variables inside your MCP client's `"env"` block override the local `.env` file (`"GRAFO_LLM_MODEL": "none"` guarantees `$0` mode even when the working directory contains a `.env` with an API key).
+   > **Governance & env precedence tip:** MCP sessions start in `GRAFO_DEFAULT_STATE=PLANNING` (18 `READ_ONLY` tools). Set `GRAFO_DEFAULT_STATE=EXECUTION` (29 tools) to enable `concierge_register`, `concierge_mine`, `concierge_commit`, and memory writes, or `MAINTENANCE` (31 tools) for destructive tools. Set `GRAFO_TOOL_PROFILE` to `full` (default), `brain`, or `code` to narrow exposed and callable tools fail-closed. Remember that variables inside your MCP client's `"env"` block override the local `.env` file (`"GRAFO_LLM_MODEL": "none"` guarantees `$0` mode even when the working directory contains a `.env` with an API key).
    To run over HTTP/SSE instead of `stdio`:
    ```env
    GRAFO_TRANSPORT=sse
@@ -167,7 +168,7 @@ Example reproducible output measured on this repository (`--mode lightweight --j
 
 ## Testing & Verification
 
-The active V4 core is covered by **471 passing automated tests** (verified in normal and `--reverse` order, plus CI across Linux, Windows, and real container `docker-smoke`):
+The active V4 core is covered by **486 passing automated tests** (verified in normal and `--reverse` order, plus CI across Linux, Windows, and real container `docker-smoke`):
 
 ```bash
 python -m pytest tests/ -q
